@@ -53,13 +53,13 @@ SSH 密钥登录是菜单 `10`，不在引导式内。
 
 ### 一键下载
 ```bash
-curl -fsSL https://raw.githubusercontent.com/flowerfimi/new_server_script/main/server-configuration.sh -o server-configuration.sh && chmod +x server-configuration.sh
+curl -fsSL https://raw.githubusercontent.com/flowerfimi/new_server_script/master/server-configuration.sh -o server-configuration.sh && chmod +x server-configuration.sh
 ```
 
 备选：
 
 ```bash
-wget -O server-configuration.sh https://raw.githubusercontent.com/flowerfimi/new_server_script/main/server-configuration.sh && chmod +x server-configuration.sh
+wget -O server-configuration.sh https://raw.githubusercontent.com/flowerfimi/new_server_script/master/server-configuration.sh && chmod +x server-configuration.sh
 ```
 
 ### 一键初始化示例
