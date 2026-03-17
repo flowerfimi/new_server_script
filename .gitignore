@@ -1,0 +1,46 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Logs / temp files
+*.log
+*.tmp
+*.temp
+*.pid
+
+# Backup / patch artifacts
+*.bak
+*.bak.*
+*.orig
+*.rej
+
+# Local environment
+.env
+.env.*
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Generated certs / local secrets
+*.pem
+*.key
+*.crt
+*.csr
+*.p12
+*.pfx
+
+# Local helper / downloaded scripts
+tcpx.sh
+
+# One-click local files
+oneclick
+one-click-run.txt
+
+# Agent file
+AGENTS.md
