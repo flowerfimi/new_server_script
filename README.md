@@ -173,6 +173,10 @@ bash server-configuration.sh \
 
 - `ssh-key-login` 在未显式传入 `--ssh-port` 时，会自动探测实际 SSH 端口，失败才回退到 `22`。
 - `ssh-key-login` 会优先自动探测公网 IPv4。
+- 不显式传入 `--ssh-key-name` 时，默认使用 `id_rsa`；这个文件名通常可被 SSH 客户端直接识别，不需要额外配置 `IdentityFile`。
+- 如需自定义密钥名，可传 `yourname` 或 `id_rsa_yourname`，最终都会归一化为 `id_rsa_yourname`。
+- 未显式传入 `--ssh-host-alias` 时，如果已经拿到公网 IPv4 且密钥名带有自定义 name，则默认使用 `<公网IPv4>-<name>`，例如 `<server-public-ip>-<ssh-key-name>`；使用默认 `id_rsa` 或无法生成时回退为 `my-server`。
+- 菜单 `10` 的 SSH Host 别名输入框也会使用同一默认规则。
 - 手动输入或显式传入 `--ssh-server-ip` 时，必须是合法公网 IPv4。
 
 以下参数必须显式提供真实值：

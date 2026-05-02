@@ -50,8 +50,8 @@ DOMAIN="${DOMAIN:-example.com}"
 CF_TOKEN="${CF_TOKEN:-YOUR_CF_API_TOKEN}"
 CF_ACCOUNT_ID="${CF_ACCOUNT_ID:-YOUR_CF_ACCOUNT_ID}"
 SELFSIGNED_CN="${SELFSIGNED_CN:-fake.local}"
-SSH_KEY_NAME="${SSH_KEY_NAME:-id_rsa_4096}"
-SSH_HOST_ALIAS="${SSH_HOST_ALIAS:-my-server}"
+SSH_KEY_NAME="${SSH_KEY_NAME:-id_rsa}"
+SSH_HOST_ALIAS="${SSH_HOST_ALIAS:-}"
 SSH_SERVER_IP="${SSH_SERVER_IP:-服务器公网IP}"
 CERT_INSTALL_DOMAIN="${CERT_INSTALL_DOMAIN:-}"
 CERT_INSTALL_KEY_FILE="${CERT_INSTALL_KEY_FILE:-}"
@@ -134,8 +134,8 @@ usage() {
 参数:
   --ssh-port <port>          SSH 端口（默认: 自动探测，失败时回退 22）
   --allow-ip "<cidr...>"     Fail2ban 额外白名单网段
-  --ssh-key-name <name>      SSH 密钥文件名（默认: id_rsa_4096）
-  --ssh-host-alias <alias>   本地 SSH config 的 Host 别名（默认: my-server）
+  --ssh-key-name <name>      SSH 密钥文件名；可传 id_rsa、name 或 id_rsa_name（默认: id_rsa）
+  --ssh-host-alias <alias>   本地 SSH config 的 Host 别名（默认: 自动使用 <公网IPv4>-<name>，失败时回退 my-server）
   --ssh-server-ip <ip>       服务器公网 IP（必须为合法公网 IPv4）
   --acme-email <email>       acme.sh 邮箱（默认: xxx@xxx.com）
   --domain <domain>          根域名（默认: example.com）
@@ -1605,11 +1605,13 @@ SCRIPT_NAME="$(basename "$0")"
 TIMESTAMP="$(date +%Y%m%d%H%M%S)"
 SSHD_CONFIG="/etc/ssh/sshd_config"
 DEFAULT_SSH_SERVER_IP="服务器公网IP"
+DEFAULT_SSH_HOST_ALIAS="my-server"
 
 SSH_PORT="${SSH_PORT:-22}"
-SSH_KEY_NAME="${SSH_KEY_NAME:-id_rsa_4096}"
-SSH_HOST_ALIAS="${SSH_HOST_ALIAS:-my-server}"
+SSH_KEY_NAME="${SSH_KEY_NAME:-id_rsa}"
+SSH_HOST_ALIAS="${SSH_HOST_ALIAS:-}"
 SSH_SERVER_IP="${SSH_SERVER_IP:-${DEFAULT_SSH_SERVER_IP}}"
+SSH_KEY_SHORT_NAME=""
 PARSED_ANY_ARG=0
 SSH_PORT_EXPLICIT=0
 
@@ -1632,8 +1634,8 @@ usage() {
 
 选项:
   --ssh-port <port>          SSH 端口（默认: 自动探测，失败时回退 22）
-  --ssh-key-name <name>      SSH 密钥文件名（默认: id_rsa_4096）
-  --ssh-host-alias <alias>   本地 SSH config 的 Host 别名（默认: my-server）
+  --ssh-key-name <name>      SSH 密钥文件名；可传 id_rsa、name 或 id_rsa_name（默认: id_rsa）
+  --ssh-host-alias <alias>   本地 SSH config 的 Host 别名（默认: 自动使用 <公网IPv4>-<name>，失败时回退 my-server）
   --ssh-server-ip <ip>       服务器公网 IP（必须为合法公网 IPv4）
   -h, --help                 显示此帮助
 EOF
@@ -1650,6 +1652,53 @@ prompt_with_default() {
   else
     printf '%s' "${input}"
   fi
+}
+
+normalize_ssh_key_name() {
+  if [[ -z "${SSH_KEY_NAME// }" ]]; then
+    die "密钥文件名不能为空。"
+  fi
+
+  if [[ "${SSH_KEY_NAME}" == "id_rsa" ]]; then
+    SSH_KEY_SHORT_NAME=""
+  elif [[ "${SSH_KEY_NAME}" == id_rsa_* ]]; then
+    SSH_KEY_SHORT_NAME="${SSH_KEY_NAME#id_rsa_}"
+  else
+    SSH_KEY_SHORT_NAME="${SSH_KEY_NAME}"
+    SSH_KEY_NAME="id_rsa_${SSH_KEY_NAME}"
+  fi
+
+  if [[ "${SSH_KEY_NAME}" != "id_rsa" && -z "${SSH_KEY_SHORT_NAME// }" ]]; then
+    die "密钥文件名不能为空。"
+  fi
+}
+
+build_default_ssh_host_alias() {
+  if [[ -z "${SSH_KEY_SHORT_NAME// }" ]]; then
+    return 1
+  fi
+
+  if ! is_public_ipv4 "${SSH_SERVER_IP}"; then
+    return 1
+  fi
+
+  printf '%s-%s' "${SSH_SERVER_IP}" "${SSH_KEY_SHORT_NAME}"
+}
+
+ensure_ssh_host_alias_default() {
+  local derived_alias=""
+
+  if [[ -n "${SSH_HOST_ALIAS// }" ]]; then
+    return 0
+  fi
+
+  derived_alias="$(build_default_ssh_host_alias || true)"
+  if [[ -n "${derived_alias}" ]]; then
+    SSH_HOST_ALIAS="${derived_alias}"
+    return 0
+  fi
+
+  SSH_HOST_ALIAS="${DEFAULT_SSH_HOST_ALIAS}"
 }
 
 require_root() {
@@ -2114,12 +2163,28 @@ should_prompt_inputs() {
   [[ "${PARSED_ANY_ARG}" -eq 0 ]]
 }
 
+prompt_ssh_key_name() {
+  local input=""
+
+  read -r -p "密钥文件名（回车使用默认值 ${SSH_KEY_NAME}）: " input
+  if [[ -z "${input}" ]]; then
+    printf '%s' "${SSH_KEY_NAME}"
+  else
+    printf '%s' "${input}"
+  fi
+}
+
 collect_ssh_key_inputs() {
-  SSH_KEY_NAME="$(prompt_with_default "密钥文件名" "${SSH_KEY_NAME}")"
+  SSH_KEY_NAME="$(prompt_ssh_key_name)"
+  normalize_ssh_key_name
+  if [[ -z "${SSH_HOST_ALIAS// }" ]]; then
+    ensure_ssh_host_alias_default
+  fi
   SSH_HOST_ALIAS="$(prompt_with_default "本地 SSH Host 别名" "${SSH_HOST_ALIAS}")"
 }
 
 print_ssh_client_tips() {
+  local ssh_command=""
   local key_file_path=""
   key_file_path="~/.ssh/${SSH_KEY_NAME}"
 
@@ -2127,7 +2192,20 @@ print_ssh_client_tips() {
   echo "下一步提示："
   echo "将私钥 ${SSH_KEY_NAME} 放到本地机器的 ~/.ssh 目录。"
   echo ""
-  echo "在该目录下的 config 文件末尾添加以下配置："
+
+  ssh_command="ssh"
+  if [[ "${SSH_KEY_NAME}" != "id_rsa" ]]; then
+    ssh_command+=" -i ${key_file_path}"
+  fi
+  if [[ "${SSH_PORT}" != "22" ]]; then
+    ssh_command+=" -p ${SSH_PORT}"
+  fi
+  ssh_command+=" root@${SSH_SERVER_IP}"
+
+  echo "可直接使用以下命令连接服务器："
+  echo "${ssh_command}"
+  echo ""
+  echo "如需使用 SSH Host 别名，再在 ~/.ssh/config 文件末尾添加以下配置："
   cat <<EOF
 Host ${SSH_HOST_ALIAS}
   HostName ${SSH_SERVER_IP}
@@ -2190,6 +2268,7 @@ configure_ssh_key_login() {
 main() {
   require_root
   parse_args "$@"
+  normalize_ssh_key_name
   resolve_ssh_port
   resolve_ssh_server_ip
 
@@ -2197,8 +2276,10 @@ main() {
     if [[ -t 0 ]]; then
       collect_ssh_key_inputs
     else
-      die "缺少 SSH 密钥参数，且当前不是交互终端。请显式传入 --ssh-key-name、--ssh-host-alias；如需覆盖自动检测结果，再传 --ssh-server-ip。"
+      die "缺少 SSH 密钥参数，且当前不是交互终端。请显式传入 --ssh-key-name；如需自定义别名再传 --ssh-host-alias，如需覆盖自动检测结果再传 --ssh-server-ip。"
     fi
+  else
+    ensure_ssh_host_alias_default
   fi
 
   ensure_pubkey_authentication_enabled
@@ -3363,7 +3444,9 @@ run_ssh_key_login_script() {
     child_args+=(--ssh-port "${SSH_PORT}")
   fi
   child_args+=(--ssh-key-name "${SSH_KEY_NAME}")
-  child_args+=(--ssh-host-alias "${SSH_HOST_ALIAS}")
+  if [[ -n "${SSH_HOST_ALIAS// }" ]]; then
+    child_args+=(--ssh-host-alias "${SSH_HOST_ALIAS}")
+  fi
   child_args+=(--ssh-server-ip "${SSH_SERVER_IP}")
 
   bash "${SSH_KEY_LOGIN_SCRIPT}" "${child_args[@]}"
