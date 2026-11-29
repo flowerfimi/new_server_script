@@ -8,6 +8,8 @@ Thumbs.db
 *~
 
 # Logs / temp files
+/tmp/
+/tests/
 *.log
 *.tmp
 *.temp

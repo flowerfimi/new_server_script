@@ -318,12 +318,33 @@ detect_sshd_port_from_file() {
   ' "${SSHD_CONFIG}"
 }
 
+detect_sshd_socket_ports() {
+  local unit listeners ports=""
+  command -v systemctl >/dev/null 2>&1 || return 1
+  for unit in ssh.socket sshd.socket; do
+    systemctl is-active --quiet "$unit" 2>/dev/null || continue
+    listeners="$(systemctl show "$unit" --property=Listen --value 2>/dev/null)" || return 2
+    ports="$(printf '%s\n' "$listeners" | grep -oE '[^[:space:]]+ \(Stream\)' |
+      sed -E 's/ \(Stream\)//; s/.*://' | awk '/^[0-9]+$/ && $1>0 && $1<65536' | sort -nu | paste -sd, -)"
+    if [[ -z "$ports" ]]; then
+      warn "活动 SSH socket 的监听端口无法解析，请显式传入 --ssh-port。"
+      return 2
+    fi
+    printf '%s' "$ports"
+    return 0
+  done
+  return 1
+}
+
 detect_sshd_port() {
   local sshd_bin=""
-  local ssh_port=""
+  local ssh_port="" socket_rc=0
+  ssh_port="$(detect_sshd_socket_ports)" && { printf '%s' "${ssh_port%%,*}"; return 0; }
+  socket_rc=$?
+  [[ "$socket_rc" -eq 2 ]] && return 1
 
   if sshd_bin="$(find_sshd_bin 2>/dev/null)"; then
-    ssh_port="$("${sshd_bin}" -T 2>/dev/null | awk '$1=="port"{print $2; exit}')"
+    ssh_port="$("${sshd_bin}" -T -f "$SSHD_CONFIG" 2>/dev/null | awk '$1=="port"{print $2; exit}')"
     if [[ -n "${ssh_port}" ]]; then
       printf '%s' "${ssh_port}"
       return 0
@@ -353,9 +374,10 @@ resolve_ssh_port() {
 
 backup_file() {
   local file="$1"
-  local backup_path="${file}.bak.${TIMESTAMP}"
+  local backup_path=""
+  backup_path="$(mktemp "${file}.bak.${TIMESTAMP}.XXXXXX")" || return 1
 
-  cp -a "${file}" "${backup_path}" || return 1
+  cp -p "${file}" "${backup_path}" || return 1
   printf '%s' "${backup_path}"
 }
 
@@ -392,7 +414,7 @@ get_pubkey_auth_status() {
   local status=""
 
   if sshd_bin="$(find_sshd_bin 2>/dev/null)"; then
-    status="$("${sshd_bin}" -T 2>/dev/null | awk '$1=="pubkeyauthentication"{print tolower($2); exit}')"
+    status="$("${sshd_bin}" -T -f "$SSHD_CONFIG" 2>/dev/null | awk '$1=="pubkeyauthentication"{print tolower($2); exit}')"
     if [[ -n "${status}" ]]; then
       printf '%s' "${status}"
       return 0
@@ -615,6 +637,40 @@ Host ${SSH_HOST_ALIAS}
 EOF
 }
 
+merge_authorized_key() (
+  umask 077
+  local target="$1" pub="$2" temp line fingerprint backup
+  [[ ! -L "$target" ]] || { warn "authorized_keys 为符号链接，请人工核对。"; return 1; }
+  fingerprint="$(ssh-keygen -lf "$pub" 2>/dev/null | awk '{print $2}')" || return 1
+  [[ -n "$fingerprint" && "$fingerprint" != *$'\n'* ]] || return 1
+  if [[ -f "$target" ]] && ssh-keygen -lf "$target" 2>/dev/null | awk '{print $2}' | grep -Fxq "$fingerprint"; then
+    chmod 600 "$target" || return 1
+    log "authorized_keys 中已存在该公钥，跳过追加。"
+    return 0
+  fi
+  temp="$(mktemp "${target}.tmp.XXXXXX")" || return 1
+  trap 'rm -f -- "$temp"' EXIT
+  if [[ -f "$target" ]]; then
+    backup="$(backup_file "$target")" || return 1
+    chmod 600 "$backup" || return 1
+    cat "$target" > "$temp" || return 1
+    if [[ -s "$target" && -n "$(tail -c 1 "$target")" ]]; then
+      printf '\n' >> "$temp" || return 1
+    fi
+  fi
+  cat "$pub" >> "$temp" || return 1
+  printf '\n' >> "$temp" || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+    ssh-keygen -lf /dev/stdin <<< "$line" >/dev/null 2>&1 || {
+      warn "合并后的 authorized_keys 含无效公钥，保留原文件。"; return 1;
+    }
+  done < "$temp"
+  chmod 600 "$temp" || return 1
+  mv -f -- "$temp" "$target" || return 1
+  log "公钥已安全合并到 ${target}"
+)
+
 configure_ssh_key_login() {
   local ssh_dir=""
   local key_path=""
@@ -649,18 +705,7 @@ configure_ssh_key_login() {
   fi
 
   chmod 600 "${key_path}" || true
-  touch "${ssh_dir}/authorized_keys" || return 1
-  chmod 600 "${ssh_dir}/authorized_keys" || true
-
-  if grep -F -x -f "${pub_path}" "${ssh_dir}/authorized_keys" >/dev/null 2>&1; then
-    log "authorized_keys 中已存在该公钥，跳过追加。"
-  else
-    cat "${pub_path}" >> "${ssh_dir}/authorized_keys" || return 1
-    log "公钥已追加到 ${ssh_dir}/authorized_keys"
-  fi
-
-  chmod 700 "${ssh_dir}" || true
-  chmod 600 "${ssh_dir}/authorized_keys" || true
+  merge_authorized_key "${ssh_dir}/authorized_keys" "$pub_path" || return 1
 
   print_ssh_client_tips
 }

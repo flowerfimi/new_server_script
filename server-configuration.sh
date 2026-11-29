@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+set +x
 set -uo pipefail
 
 # Server bootstrap script based on:
@@ -39,6 +40,7 @@ RUN_IPV6_CHECK=0
 RUN_DOCKER=0
 RUN_ACME=0
 RUN_CF_CERT=0
+RUN_CF_REPAIR=0
 RUN_SELF_SIGNED=0
 RUN_NGINX_DIRS=0
 RUN_NGINX_DOCKER=0
@@ -61,7 +63,9 @@ NGINX_DOCKER_NETWORK_MODE="${NGINX_DOCKER_NETWORK_MODE:-}"
 
 RUN_GUIDED=0
 COPY_SELFSIGNED_TO_WWWSSL=1
+FORCE_SELF_SIGNED=0
 FORCE_REPLACE_NGINX=0
+NO_REPLACE_NGINX=0
 FAILURES=()
 
 log() {
@@ -118,9 +122,11 @@ usage() {
   --check-ipv6               检测 IPv6 支持并提示（不运行 ipv6-manager.sh）
   --with-docker              安装 Docker
   --with-acme                安装 acme.sh
+  --repair-cf-credentials    核对并迁移指定域名已有证书的 Cloudflare 凭据
   --issue-cert               通过 Cloudflare DNS 申请泛域名证书
-  --self-signed              在 /root/cert 生成自签证书（默认复制到 /www/ssl/selfsigned.*）
-  --nginx-dirs               创建 Nginx 目录并写入 nginx.conf/default.conf/redirect.conf/example.conf/index.html/compose.yaml
+  --self-signed              在 /root/cert 生成自签证书（已有有效证书时复用，默认复制到 /www/ssl/selfsigned.*）
+  --force-self-signed        强制重新生成自签证书（用于主动轮换）
+  --nginx-dirs               初始化 Nginx 目录并补齐缺失模板，保留已有配置和站点
   --with-nginx-docker        使用 Docker Compose 部署 Nginx
   --nginx-bridge-network     部署 Nginx 时使用 bridge 网络（默认）
   --nginx-host-network       部署 Nginx 时使用 host 网络
@@ -163,9 +169,17 @@ clear_screen() {
 
 backup_file_if_exists() {
   local file="$1"
+  local backup_path=""
   if [[ -f "$file" ]]; then
-    cp -a "$file" "${file}.bak.${TIMESTAMP}" || return 1
-    log "已备份 ${file} -> ${file}.bak.${TIMESTAMP}"
+    backup_path="$(mktemp "${file}.bak.${TIMESTAMP}.XXXXXX")" || return 1
+    if ! cp -p -- "$file" "$backup_path"; then
+      rm -f -- "$backup_path"
+      return 1
+    fi
+    log "已备份 ${file} -> ${backup_path}"
+  fi
+  if [[ -n "${2:-}" ]]; then
+    printf -v "$2" '%s' "$backup_path"
   fi
 }
 
@@ -176,6 +190,7 @@ reset_task_flags() {
   RUN_DOCKER=0
   RUN_ACME=0
   RUN_CF_CERT=0
+  RUN_CF_REPAIR=0
   RUN_SELF_SIGNED=0
   RUN_NGINX_DIRS=0
   RUN_NGINX_DOCKER=0
@@ -185,7 +200,7 @@ reset_task_flags() {
 
 any_task_selected() {
   if [[ "${RUN_FAIL2BAN}" -eq 1 || "${RUN_TCP_TUNING}" -eq 1 || "${RUN_IPV6_CHECK}" -eq 1 || \
-        "${RUN_DOCKER}" -eq 1 || "${RUN_ACME}" -eq 1 || "${RUN_CF_CERT}" -eq 1 || \
+        "${RUN_DOCKER}" -eq 1 || "${RUN_ACME}" -eq 1 || "${RUN_CF_CERT}" -eq 1 || "${RUN_CF_REPAIR}" -eq 1 || \
         "${RUN_SELF_SIGNED}" -eq 1 || "${RUN_NGINX_DIRS}" -eq 1 || \
         "${RUN_NGINX_DOCKER}" -eq 1 || "${RUN_SSH_KEY_LOGIN}" -eq 1 || \
         "${RUN_INSTALL_CERT}" -eq 1 ]]; then
@@ -246,6 +261,19 @@ install_packages() {
   return 0
 }
 
+find_sshd_bin() {
+  local candidate=""
+
+  for candidate in "$(command -v sshd 2>/dev/null)" /usr/sbin/sshd /usr/local/sbin/sshd /sbin/sshd; do
+    if [[ -n "${candidate}" && -x "${candidate}" ]]; then
+      printf '%s' "${candidate}"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
 detect_sshd_port_from_file() {
   if [[ ! -f "${SSHD_CONFIG}" ]]; then
     return 1
@@ -274,25 +302,49 @@ detect_sshd_port_from_file() {
   ' "${SSHD_CONFIG}"
 }
 
-detect_sshd_port() {
-  local sshd_bin=""
-  local ssh_port=""
-
-  if sshd_bin="$(find_sshd_bin 2>/dev/null)"; then
-    ssh_port="$("${sshd_bin}" -T 2>/dev/null | awk '$1=="port"{print $2; exit}')"
-    if [[ -n "${ssh_port}" ]]; then
-      printf '%s' "${ssh_port}"
-      return 0
+detect_sshd_socket_ports() {
+  local unit listeners ports=""
+  command -v systemctl >/dev/null 2>&1 || return 1
+  for unit in ssh.socket sshd.socket; do
+    systemctl is-active --quiet "$unit" 2>/dev/null || continue
+    listeners="$(systemctl show "$unit" --property=Listen --value 2>/dev/null)" || return 2
+    ports="$(printf '%s\n' "$listeners" | grep -oE '[^[:space:]]+ \(Stream\)' |
+      sed -E 's/ \(Stream\)//; s/.*://' | awk '/^[0-9]+$/ && $1>0 && $1<65536' | sort -nu | paste -sd, -)"
+    if [[ -z "$ports" ]]; then
+      warn "活动 SSH socket 的监听端口无法解析，请显式传入 --ssh-port。"
+      return 2
     fi
-  fi
+    printf '%s' "$ports"
+    return 0
+  done
+  return 1
+}
 
-  ssh_port="$(detect_sshd_port_from_file 2>/dev/null || true)"
-  if [[ -n "${ssh_port}" ]]; then
-    printf '%s' "${ssh_port}"
+detect_sshd_port() {
+  local sshd_bin="" ssh_port="" socket_rc=0
+  if [[ "${SSH_PORT_EXPLICIT}" -eq 1 ]]; then
+    [[ "$SSH_PORT" =~ ^[0-9]+$ ]] && ((10#$SSH_PORT > 0 && 10#$SSH_PORT < 65536)) || return 1
+    printf '%s' "$SSH_PORT"
     return 0
   fi
-
-  printf '22'
+  ssh_port="$(detect_sshd_socket_ports)" && { printf '%s' "$ssh_port"; return 0; }
+  socket_rc=$?
+  [[ "$socket_rc" -eq 2 ]] && return 1
+  if sshd_bin="$(find_sshd_bin 2>/dev/null)"; then
+    ssh_port="$("${sshd_bin}" -T -f "$SSHD_CONFIG" 2>/dev/null | awk '$1=="port"{print $2}' | sort -nu | paste -sd, -)"
+    if [[ -n "$ssh_port" ]]; then
+      printf '%s' "$ssh_port"
+      return 0
+    fi
+    warn "sshd -T 失败，请检查 Include 配置或显式传入 --ssh-port。"
+    return 1
+  fi
+  if grep -Eiq '^[[:space:]]*Include[[:space:]]' "$SSHD_CONFIG" 2>/dev/null; then
+    warn "缺少 sshd，无法解析 Include；请显式传入 --ssh-port。"
+    return 1
+  fi
+  ssh_port="$(detect_sshd_port_from_file 2>/dev/null || true)"
+  printf '%s' "${ssh_port:-22}"
 }
 
 detect_sshd_systemd_unit() {
@@ -1918,12 +1970,33 @@ detect_sshd_port_from_file() {
   ' "${SSHD_CONFIG}"
 }
 
+detect_sshd_socket_ports() {
+  local unit listeners ports=""
+  command -v systemctl >/dev/null 2>&1 || return 1
+  for unit in ssh.socket sshd.socket; do
+    systemctl is-active --quiet "$unit" 2>/dev/null || continue
+    listeners="$(systemctl show "$unit" --property=Listen --value 2>/dev/null)" || return 2
+    ports="$(printf '%s\n' "$listeners" | grep -oE '[^[:space:]]+ \(Stream\)' |
+      sed -E 's/ \(Stream\)//; s/.*://' | awk '/^[0-9]+$/ && $1>0 && $1<65536' | sort -nu | paste -sd, -)"
+    if [[ -z "$ports" ]]; then
+      warn "活动 SSH socket 的监听端口无法解析，请显式传入 --ssh-port。"
+      return 2
+    fi
+    printf '%s' "$ports"
+    return 0
+  done
+  return 1
+}
+
 detect_sshd_port() {
   local sshd_bin=""
-  local ssh_port=""
+  local ssh_port="" socket_rc=0
+  ssh_port="$(detect_sshd_socket_ports)" && { printf '%s' "${ssh_port%%,*}"; return 0; }
+  socket_rc=$?
+  [[ "$socket_rc" -eq 2 ]] && return 1
 
   if sshd_bin="$(find_sshd_bin 2>/dev/null)"; then
-    ssh_port="$("${sshd_bin}" -T 2>/dev/null | awk '$1=="port"{print $2; exit}')"
+    ssh_port="$("${sshd_bin}" -T -f "$SSHD_CONFIG" 2>/dev/null | awk '$1=="port"{print $2; exit}')"
     if [[ -n "${ssh_port}" ]]; then
       printf '%s' "${ssh_port}"
       return 0
@@ -1953,9 +2026,10 @@ resolve_ssh_port() {
 
 backup_file() {
   local file="$1"
-  local backup_path="${file}.bak.${TIMESTAMP}"
+  local backup_path=""
+  backup_path="$(mktemp "${file}.bak.${TIMESTAMP}.XXXXXX")" || return 1
 
-  cp -a "${file}" "${backup_path}" || return 1
+  cp -p "${file}" "${backup_path}" || return 1
   printf '%s' "${backup_path}"
 }
 
@@ -1992,7 +2066,7 @@ get_pubkey_auth_status() {
   local status=""
 
   if sshd_bin="$(find_sshd_bin 2>/dev/null)"; then
-    status="$("${sshd_bin}" -T 2>/dev/null | awk '$1=="pubkeyauthentication"{print tolower($2); exit}')"
+    status="$("${sshd_bin}" -T -f "$SSHD_CONFIG" 2>/dev/null | awk '$1=="pubkeyauthentication"{print tolower($2); exit}')"
     if [[ -n "${status}" ]]; then
       printf '%s' "${status}"
       return 0
@@ -2215,6 +2289,40 @@ Host ${SSH_HOST_ALIAS}
 EOF
 }
 
+merge_authorized_key() (
+  umask 077
+  local target="$1" pub="$2" temp line fingerprint backup
+  [[ ! -L "$target" ]] || { warn "authorized_keys 为符号链接，请人工核对。"; return 1; }
+  fingerprint="$(ssh-keygen -lf "$pub" 2>/dev/null | awk '{print $2}')" || return 1
+  [[ -n "$fingerprint" && "$fingerprint" != *$'\n'* ]] || return 1
+  if [[ -f "$target" ]] && ssh-keygen -lf "$target" 2>/dev/null | awk '{print $2}' | grep -Fxq "$fingerprint"; then
+    chmod 600 "$target" || return 1
+    log "authorized_keys 中已存在该公钥，跳过追加。"
+    return 0
+  fi
+  temp="$(mktemp "${target}.tmp.XXXXXX")" || return 1
+  trap 'rm -f -- "$temp"' EXIT
+  if [[ -f "$target" ]]; then
+    backup="$(backup_file "$target")" || return 1
+    chmod 600 "$backup" || return 1
+    cat "$target" > "$temp" || return 1
+    if [[ -s "$target" && -n "$(tail -c 1 "$target")" ]]; then
+      printf '\n' >> "$temp" || return 1
+    fi
+  fi
+  cat "$pub" >> "$temp" || return 1
+  printf '\n' >> "$temp" || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+    ssh-keygen -lf /dev/stdin <<< "$line" >/dev/null 2>&1 || {
+      warn "合并后的 authorized_keys 含无效公钥，保留原文件。"; return 1;
+    }
+  done < "$temp"
+  chmod 600 "$temp" || return 1
+  mv -f -- "$temp" "$target" || return 1
+  log "公钥已安全合并到 ${target}"
+)
+
 configure_ssh_key_login() {
   local ssh_dir=""
   local key_path=""
@@ -2249,18 +2357,7 @@ configure_ssh_key_login() {
   fi
 
   chmod 600 "${key_path}" || true
-  touch "${ssh_dir}/authorized_keys" || return 1
-  chmod 600 "${ssh_dir}/authorized_keys" || true
-
-  if grep -F -x -f "${pub_path}" "${ssh_dir}/authorized_keys" >/dev/null 2>&1; then
-    log "authorized_keys 中已存在该公钥，跳过追加。"
-  else
-    cat "${pub_path}" >> "${ssh_dir}/authorized_keys" || return 1
-    log "公钥已追加到 ${ssh_dir}/authorized_keys"
-  fi
-
-  chmod 700 "${ssh_dir}" || true
-  chmod 600 "${ssh_dir}/authorized_keys" || true
+  merge_authorized_key "${ssh_dir}/authorized_keys" "$pub_path" || return 1
 
   print_ssh_client_tips
 }
@@ -2482,7 +2579,7 @@ configure_fail2ban() {
   require_systemd_for_fail2ban || return 1
   ensure_fail2ban_installed || return 1
 
-  ssh_port="$(detect_sshd_port)"
+  ssh_port="$(detect_sshd_port)" || return 1
   ssh_unit="$(detect_sshd_systemd_unit)" || {
     warn "未能识别当前 SSH 的 systemd unit（ssh.service / sshd.service）。"
     return 1
@@ -2820,35 +2917,186 @@ install_acme() {
   return 0
 }
 
-issue_cf_cert() {
-  local acme_bin=""
+resolve_cf_zone() (
+  set +x
+  CF_TOKEN="$CF_TOKEN" CF_ACCOUNT_ID="$CF_ACCOUNT_ID" CF_DOMAIN="$DOMAIN" python3 - <<'PY'
+import json, os, re, sys, urllib.request, urllib.parse
+domain = os.environ['CF_DOMAIN']
+token = os.environ['CF_TOKEN']
+account = os.environ['CF_ACCOUNT_ID']
+if not re.fullmatch(r'[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?', domain) or '.' not in domain or any(not x or len(x)>63 or x.startswith('-') or x.endswith('-') for x in domain.split('.')):
+    sys.exit('域名格式无效；请提供小写根域名。')
+if not re.fullmatch(r'[A-Za-z0-9_-]+', token) or not re.fullmatch(r'[a-fA-F0-9]{32}', account):
+    sys.exit('Cloudflare 凭据格式无效。')
+def get(path):
+    req = urllib.request.Request('https://api.cloudflare.com/client/v4/' + path,
+        headers={'Authorization': 'Bearer ' + token})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as response:
+            data = json.load(response)
+        if data.get('success') is not True:
+            raise ValueError()
+        return data['result']
+    except Exception:
+        sys.exit('Cloudflare Zone 查询失败，请检查 Token 权限和网络。')
+zones = get('zones?' + urllib.parse.urlencode({'name': domain, 'per_page': 50}))
+if len(zones) != 1 or zones[0].get('name') != domain:
+    sys.exit('必须提供 Token 可访问的 Zone 根域名；仅申请根域名及其泛域名。')
+zone = zones[0]
+if not re.fullmatch(r'[a-fA-F0-9]{32}', zone.get('id', '')):
+    sys.exit('Cloudflare 返回的 Zone ID 无效。')
+checked = get('zones/' + zone['id'])
+if checked.get('name') != domain or checked.get('id') != zone['id'] or checked.get('account', {}).get('id') != account:
+    sys.exit('Cloudflare Zone 与 Account ID 不匹配。')
+print(zone['id'])
+PY
+)
 
+audit_cf_credentials() {
+  python3 - "${HOME}/.acme.sh" <<'PY'
+import pathlib, re, sys
+home = pathlib.Path(sys.argv[1])
+for conf in sorted(home.glob('*/*.conf')):
+    if conf.is_symlink() or conf.parent.is_symlink():
+        sys.exit('证书配置为符号链接，请人工核对。')
+    text = conf.read_text()
+    if re.search(r'^Le_Webroot=.*dns_cf', text, re.M):
+        conf.chmod(0o600)
+        complete = all(re.search(r'^' + k + r"=['\"]?[^'\"\n]+", text, re.M) for k in ('CF_Token', 'CF_Account_ID', 'CF_Zone_ID'))
+        print(('凭据独立保存（归属需 API 核对）: ' if complete else '待迁移旧凭据: ') + conf.parent.name)
+account = home / 'account.conf'
+if account.is_file():
+    if account.is_symlink():
+        sys.exit('account.conf 为符号链接，请人工核对。')
+    account.chmod(0o600)
+PY
+}
+
+save_cf_domain_credentials() (
+  set +x
+  umask 077
+  CF_TOKEN="$CF_TOKEN" CF_ACCOUNT_ID="$CF_ACCOUNT_ID" CF_ZONE_ID="$CF_ZONE_ID" \
+    python3 - "${HOME}/.acme.sh" "$DOMAIN" "${1:-required}" <<'PY'
+import os, pathlib, re, shlex, sys, tempfile
+home, domain, mode = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+values = {k: os.environ[e] for k, e in [('CF_Token','CF_TOKEN'),('CF_Account_ID','CF_ACCOUNT_ID'),('CF_Zone_ID','CF_ZONE_ID')]}
+configs = [home / suffix / (domain + '.conf') for suffix in (domain, domain + '_ecc')]
+pending = []
+for conf in configs:
+    if not conf.is_file():
+        continue
+    if conf.is_symlink() or conf.parent.is_symlink():
+        sys.exit('凭据配置为符号链接，请人工核对。')
+    text = conf.read_text()
+    def field(name):
+        matches = re.findall(r'^' + name + r'=(.*)$', text, re.M)
+        if len(matches) != 1:
+            return None
+        parsed = shlex.split(matches[0])
+        return parsed[0] if len(parsed) == 1 else ''
+    if field('Le_Domain') != domain or field('Le_Alt') != '*.' + domain or field('Le_Webroot') != 'dns_cf':
+        sys.exit('已有证书配置不是目标根域名及泛域名的 dns_cf 配置，请人工核对并重新申请。')
+    pending.append((conf, text))
+if not pending and mode == 'required':
+    sys.exit('未找到对应的已有证书配置。')
+for conf, text in pending:
+    conf.chmod(0o600)
+    # Preserve a unique recovery point; never execute the shell configuration.
+    fd, backup = tempfile.mkstemp(prefix=conf.name + '.bak.', dir=conf.parent)
+    with os.fdopen(fd, 'w') as out:
+        out.write(text)
+    lines = [line for line in text.splitlines() if not re.match(r'^(?:SAVED_)?CF_(?:Token|Account_ID|Zone_ID|Key|Email)=', line)]
+    lines.extend(k + '=' + shlex.quote(v) for k, v in values.items())
+    updated = '\n'.join(lines) + '\n'
+    fd, temp = tempfile.mkstemp(prefix=conf.name + '.tmp.', dir=conf.parent)
+    try:
+        with os.fdopen(fd, 'w') as out:
+            out.write(updated)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temp, conf)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+PY
+)
+
+prepare_cf_credentials() {
   require_root || return 1
-
-  if [[ -z "${DOMAIN// }" || -z "${CF_TOKEN// }" || -z "${CF_ACCOUNT_ID// }" ]]; then
-    warn "缺少域名、CF Token 或 CF Account ID。"
-    return 1
+  validate_domain_input "$DOMAIN" || return 1
+  if ! command -v python3 >/dev/null 2>&1; then
+    detect_pkg_manager || return 1
+    install_packages python3 || return 1
   fi
-  validate_domain_input "${DOMAIN}" || return 1
-  if [[ "${CF_TOKEN}" == "YOUR_CF_API_TOKEN" || "${CF_ACCOUNT_ID}" == "YOUR_CF_ACCOUNT_ID" ]]; then
-    warn "Cloudflare 凭据仍是占位值，请先替换。"
-    return 1
-  fi
+  CF_ZONE_ID="$(resolve_cf_zone)" || return 1
+  audit_cf_credentials || return 1
+}
 
+repair_cf_credentials() {
+  prepare_cf_credentials || return 1
+  save_cf_domain_credentials required || return 1
+  log "已核对 Zone/Account 并迁移 ${DOMAIN} 的凭据，无需等待续期窗口。"
+}
+
+issue_cf_cert() {
+  local acme_bin="" rc=0
+  prepare_cf_credentials || return 1
   if ! acme_installed; then
     install_acme || return 1
   fi
   acme_bin="$(get_acme_bin)" || return 1
+  save_cf_domain_credentials optional || return 1
+  (
+    set +x
+    umask 077
+    export CF_Token="$CF_TOKEN" CF_Account_ID="$CF_ACCOUNT_ID" CF_Zone_ID="$CF_ZONE_ID"
+    export OUTPUT_INSECURE=0
+    unset CF_Key CF_Email
+    "${acme_bin}" --issue --server letsencrypt --dns dns_cf --keylength ec-256 --debug 0 --log-level 1 \
+      --config-home "${HOME}/.acme.sh" --cert-home "${HOME}/.acme.sh" \
+      -d "$DOMAIN" -d "*.$DOMAIN"
+  ) || rc=$?
+  # acme.sh returns 2 when an unchanged certificate is not due for renewal.
+  [[ "$rc" -eq 0 || "$rc" -eq 2 ]] || return "$rc"
+  save_cf_domain_credentials required || return 1
+  CERT_INSTALL_DOMAIN="$DOMAIN"
+  log "证书申请处理完成，独立凭据已保存（包含未到续期窗口的证书）。"
+}
 
-  log "开始申请 Cloudflare DNS 泛域名证书..."
-  export CF_Token="${CF_TOKEN}"
-  export CF_Account_ID="${CF_ACCOUNT_ID}"
-  "${acme_bin}" --set-default-ca --server letsencrypt || return 1
-  "${acme_bin}" --issue --dns dns_cf -d "${DOMAIN}" -d "*.${DOMAIN}" || return 1
-
-  CERT_INSTALL_DOMAIN="${DOMAIN}"
-  log "证书申请命令执行完成。"
-  return 0
+write_cert_reload_hook() {
+  local hook="${HOME}/.acme.sh/nginx-cert-reload.sh"
+  local temp=""
+  backup_file_if_exists "$hook" || return 1
+  temp="$(mktemp "${hook}.tmp.XXXXXX")" || return 1
+  if ! cat > "$temp" <<'__CERT_RELOAD_HOOK__'
+#!/usr/bin/env bash
+set -uo pipefail
+domain="$1"; cert="$2"; custom="$3"
+docker exec nginx nginx -t || exit 1
+bash -c "$custom" || exit 1
+expected="$(openssl x509 -in "$cert" -noout -fingerprint -sha256)" || exit 1
+[[ -n "$expected" ]] || exit 1
+for attempt in 1 2 3 4 5; do
+  actual="$(timeout 10 openssl s_client -connect 127.0.0.1:443 -servername "$domain" </dev/null 2>/dev/null |
+    openssl x509 -noout -fingerprint -sha256 2>/dev/null)" || actual=""
+  if [[ "$actual" == "$expected" ]]; then
+    printf 'Nginx 已加载目标证书: %s\n' "$domain"
+    exit 0
+  fi
+  sleep 1
+done
+printf 'Nginx 实际证书与安装文件不一致，请检查站点、监听地址及端口。\n' >&2
+exit 1
+__CERT_RELOAD_HOOK__
+  then
+    rm -f -- "$temp"
+    return 1
+  fi
+  if ! chmod 700 "$temp" || ! mv -f -- "$temp" "$hook"; then
+    rm -f -- "$temp"
+    return 1
+  fi
+  printf -v CERT_VERIFIED_RELOAD_CMD 'bash %q %q %q %q' "$hook" "$1" "$2" "$3"
 }
 
 install_domain_cert() {
@@ -2857,6 +3105,7 @@ install_domain_cert() {
   local key_file=""
   local fullchain_file=""
   local reload_cmd=""
+  local -a cert_args=()
 
   require_root || return 1
 
@@ -2871,6 +3120,15 @@ install_domain_cert() {
     install_domain="$(select_acme_cert_domain "")" || return 1
   fi
 
+  [[ "$install_domain" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || return 1
+  if [[ -f "${HOME}/.acme.sh/${install_domain}_ecc/${install_domain}.conf" ]]; then
+    cert_args+=(--ecc)
+  elif [[ ! -f "${HOME}/.acme.sh/${install_domain}/${install_domain}.conf" ]]; then
+    warn "未找到目标证书配置。"; return 1
+  fi
+  command -v openssl >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1 || {
+    warn "证书生效验证需要 openssl 和 timeout。"; return 1;
+  }
   key_file="${CERT_INSTALL_KEY_FILE:-/www/ssl/${install_domain}.key.pem}"
   fullchain_file="${CERT_INSTALL_FULLCHAIN_FILE:-/www/ssl/${install_domain}.cert.pem}"
   reload_cmd="${CERT_RELOAD_CMD:-docker exec nginx nginx -s reload}"
@@ -2878,10 +3136,20 @@ install_domain_cert() {
   mkdir -p "$(dirname "${key_file}")" || return 1
   mkdir -p "$(dirname "${fullchain_file}")" || return 1
 
-  "${acme_bin}" --install-cert -d "${install_domain}" \
+  write_cert_reload_hook "$install_domain" "$fullchain_file" "$reload_cmd" || return 1
+  [[ ! -f "$key_file" ]] || chmod 600 "$key_file" || return 1
+  backup_file_if_exists "$key_file" || return 1
+  backup_file_if_exists "$fullchain_file" || return 1
+  (
+  umask 077
+  [[ ! -f "$key_file" ]] || chmod 600 "$key_file" || exit 1
+  "${acme_bin}" --install-cert "${cert_args[@]}" \
+    --config-home "${HOME}/.acme.sh" --cert-home "${HOME}/.acme.sh" -d "${install_domain}" \
     --key-file "${key_file}" \
     --fullchain-file "${fullchain_file}" \
-    --reloadcmd "${reload_cmd}" || return 1
+    --reloadcmd "${CERT_VERIFIED_RELOAD_CMD}"
+  ) || return 1
+  chmod 600 "$key_file" || return 1
 
   CERT_INSTALL_DOMAIN="${install_domain}"
   CERT_INSTALL_KEY_FILE="${key_file}"
@@ -2892,37 +3160,123 @@ install_domain_cert() {
   return 0
 }
 
+self_signed_cert_pair_valid() {
+  local crt="$1"
+  local key="$2"
+  local crt_pub=""
+  local key_pub=""
+
+  [[ -f "${crt}" && -s "${crt}" && -f "${key}" && -s "${key}" ]] || return 1
+  openssl x509 -in "${crt}" -noout -checkend 0 >/dev/null 2>&1 || return 1
+  crt_pub="$(openssl x509 -in "${crt}" -noout -pubkey 2>/dev/null)" || return 1
+  key_pub="$(openssl pkey -in "${key}" -pubout 2>/dev/null)" || return 1
+  [[ -n "${crt_pub}" && "${crt_pub}" == "${key_pub}" ]]
+}
+
+install_self_signed_cert_pair() (
+  local source_crt="$1" source_key="$2" target_crt="$3" target_key="$4"
+  local path staging key_backup=""
+
+  for path in "$target_key" "$target_crt"; do
+    if [[ -L "$path" || ( -e "$path" && ! -f "$path" ) ]]; then
+      warn "自签证书目标不是普通文件，请人工核对: ${path}"
+      return 1
+    fi
+  done
+
+  staging="$(mktemp -d "${target_crt%/*}/.selfsigned.XXXXXX")" || return 1
+  trap 'rm -f -- "$staging/key.pem" "$staging/cert.pem" "$staging/previous.key"; rmdir -- "$staging"' EXIT
+  cp -- "$source_key" "$staging/key.pem" || return 1
+  cp -- "$source_crt" "$staging/cert.pem" || return 1
+  chmod 600 "$staging/key.pem" || return 1
+  chmod 644 "$staging/cert.pem" || return 1
+  if ! self_signed_cert_pair_valid "$staging/cert.pem" "$staging/key.pem"; then
+    warn "暂存的自签证书与私钥未通过校验，目标文件保持原样。"
+    return 1
+  fi
+
+  backup_file_if_exists "$target_key" key_backup || return 1
+  backup_file_if_exists "$target_crt" || return 1
+  if [[ -n "$key_backup" ]]; then
+    chmod 600 "$key_backup" || return 1
+    cp -p -- "$key_backup" "$staging/previous.key" || return 1
+  fi
+  mv -fT -- "$staging/key.pem" "$target_key" || return 1
+  if mv -fT -- "$staging/cert.pem" "$target_crt"; then
+    return 0
+  fi
+
+  # A failed rename leaves the old certificate in place. Roll back the key.
+  if [[ -n "$key_backup" ]]; then
+    if ! mv -fT -- "$staging/previous.key" "$target_key"; then
+      warn "恢复旧私钥失败，请从备份 ${key_backup} 恢复后再重载 Nginx。"
+      return 1
+    fi
+  elif ! rm -f -- "$target_key"; then
+    warn "清理未完成安装的私钥失败，请检查 ${target_key}。"
+    return 1
+  fi
+  warn "替换自签证书失败，已恢复此前的文件状态。"
+  return 1
+)
+
 generate_self_signed_cert() {
+  require_root || return 1
+  detect_pkg_manager || return 1
+  install_packages openssl || return 1
+  generate_self_signed_cert_files
+}
+
+generate_self_signed_cert_files() (
   local safe_cn=""
   local output_dir="/root/cert"
   local key_path=""
   local crt_path=""
   local target_key="/www/ssl/selfsigned.key.pem"
   local target_crt="/www/ssl/selfsigned.cert.pem"
-
-  require_root || return 1
-  detect_pkg_manager || return 1
-  install_packages openssl || return 1
+  local staging="${output_dir}/.selfsigned.lock"
 
   safe_cn="${SELFSIGNED_CN//[^a-zA-Z0-9._-]/_}"
   mkdir -p "${output_dir}" || return 1
+  if ! (umask 077; mkdir -- "$staging"); then
+    warn "无法取得自签证书写入锁，请检查 ${staging}。"
+    return 1
+  fi
+  trap 'rm -f -- "$staging/cert.pem" "$staging/key.pem"; rmdir -- "$staging"' EXIT
   key_path="${output_dir}/selfsigned.${safe_cn}.key.pem"
   crt_path="${output_dir}/selfsigned.${safe_cn}.cert.pem"
 
+  if [[ "${FORCE_SELF_SIGNED}" -eq 0 ]]; then
+    if [[ "${COPY_SELFSIGNED_TO_WWWSSL}" -eq 1 ]] && self_signed_cert_pair_valid "${target_crt}" "${target_key}"; then
+      chmod 600 "${target_key}" || true
+      chmod 644 "${target_crt}" || true
+      log "检测到已有有效自签证书，保留复用: ${target_crt}（如需轮换请传入 --force-self-signed）。"
+      return 0
+    fi
+    if self_signed_cert_pair_valid "${crt_path}" "${key_path}"; then
+      chmod 600 "${key_path}" || true
+      chmod 644 "${crt_path}" || true
+      if [[ "${COPY_SELFSIGNED_TO_WWWSSL}" -eq 1 ]]; then
+        mkdir -p /www/ssl || return 1
+        install_self_signed_cert_pair "$crt_path" "$key_path" "$target_crt" "$target_key" || return 1
+        log "已复用已有自签证书并同步到: ${target_crt} 与 ${target_key}"
+      else
+        log "检测到已有有效自签证书，保留复用: ${crt_path}（如需轮换请传入 --force-self-signed）。"
+      fi
+      return 0
+    fi
+  fi
+
   openssl req -x509 -nodes -newkey rsa:2048 -days 3650 \
-    -keyout "${key_path}" \
-    -out "${crt_path}" \
+    -keyout "$staging/key.pem" \
+    -out "$staging/cert.pem" \
     -subj "/CN=${SELFSIGNED_CN}" || return 1
 
-  chmod 600 "${key_path}" || true
-  chmod 644 "${crt_path}" || true
+  install_self_signed_cert_pair "$staging/cert.pem" "$staging/key.pem" "$crt_path" "$key_path" || return 1
 
   if [[ "${COPY_SELFSIGNED_TO_WWWSSL}" -eq 1 ]]; then
     mkdir -p /www/ssl || return 1
-    cp -f "${key_path}" "${target_key}" || return 1
-    cp -f "${crt_path}" "${target_crt}" || return 1
-    chmod 600 "${target_key}" || true
-    chmod 644 "${target_crt}" || true
+    install_self_signed_cert_pair "$staging/cert.pem" "$staging/key.pem" "$target_crt" "$target_key" || return 1
     log "已复制到: ${target_crt} 与 ${target_key}"
   else
     log "按用户选择，不复制到 /www/ssl。"
@@ -2930,20 +3284,19 @@ generate_self_signed_cert() {
 
   log "自签证书已生成: ${crt_path}"
   return 0
-}
+)
 
-write_nginx_template_files() {
-  local nginx_compose_file="/root/nginx/compose.yaml"
-
-  backup_file_if_exists /root/nginx/nginx.conf || return 1
-  backup_file_if_exists /root/nginx/conf.d/default.conf || return 1
-  backup_file_if_exists /root/nginx/conf.d/redirect.conf || return 1
-  backup_file_if_exists /root/nginx/conf.d/example.conf || return 1
-  backup_file_if_exists /root/nginx/html/index.html || return 1
-  backup_file_if_exists "${nginx_compose_file}" || return 1
+write_nginx_template_files() (
+  local staging file existing=0
+  [[ -e /root/nginx/nginx.conf || -L /root/nginx/nginx.conf ]] && existing=1
+  compgen -G '/root/nginx/conf.d/*.conf' >/dev/null && existing=1
+  staging="$(mktemp -d /root/nginx/.templates.XXXXXX)" || return 1
+  trap 'rm -rf -- "$staging"' EXIT
+  mkdir -p "$staging/conf.d" "$staging/html" || return 1
+  local nginx_compose_file="$staging/compose.yaml"
   resolve_nginx_docker_network_mode || return 1
 
-  cat > /root/nginx/nginx.conf <<'__NGINX_MAIN__'
+  cat > "${staging}/nginx.conf" <<'__NGINX_MAIN__'
 user www-data;
 worker_processes auto;
 worker_cpu_affinity auto;
@@ -3038,7 +3391,7 @@ http {
 #}
 __NGINX_MAIN__
 
-  cat > /root/nginx/conf.d/default.conf <<'__NGINX_DEFAULT__'
+  cat > "${staging}/conf.d/default.conf" <<'__NGINX_DEFAULT__'
 server {
     listen       80;
     server_name  localhost;
@@ -3084,7 +3437,7 @@ server {
 }
 __NGINX_DEFAULT__
 
-  cat > /root/nginx/conf.d/redirect.conf <<'__NGINX_REDIRECT__'
+  cat > "${staging}/conf.d/redirect.conf" <<'__NGINX_REDIRECT__'
 # =====================
 # HTTP 重定向到 HTTPS
 # =====================
@@ -3115,7 +3468,7 @@ server {
 __NGINX_REDIRECT__
 
   if [[ "${NGINX_DOCKER_NETWORK_MODE}" == "host" ]]; then
-    cat > /root/nginx/conf.d/example.conf <<'__NGINX_EXAMPLE_HOST__'
+    cat > "${staging}/conf.d/example.conf" <<'__NGINX_EXAMPLE_HOST__'
 # =====================
 # example.com 站点示例（host 网络）
 # =====================
@@ -3152,7 +3505,7 @@ server {
 }
 __NGINX_EXAMPLE_HOST__
   else
-    cat > /root/nginx/conf.d/example.conf <<'__NGINX_EXAMPLE_BRIDGE__'
+    cat > "${staging}/conf.d/example.conf" <<'__NGINX_EXAMPLE_BRIDGE__'
 # =====================
 # example.com 站点示例（bridge 网络）
 # =====================
@@ -3190,7 +3543,7 @@ server {
 __NGINX_EXAMPLE_BRIDGE__
   fi
 
-  cat > /root/nginx/html/index.html <<'__NGINX_INDEX__'
+  cat > "${staging}/html/index.html" <<'__NGINX_INDEX__'
 <!DOCTYPE html>
 <html>
 <head>
@@ -3250,9 +3603,20 @@ __NGINX_COMPOSE_BRIDGE__
 __NGINX_COMPOSE_TAIL__
   } > "${nginx_compose_file}" || return 1
 
-  log "已写入 Nginx 配置模板文件（含 example.conf 与 compose.yaml，网络模式: ${NGINX_DOCKER_NETWORK_MODE}）。"
+  local -a created=()
+  for file in nginx.conf conf.d/default.conf conf.d/redirect.conf conf.d/example.conf html/index.html compose.yaml; do
+    [[ -e "/root/nginx/$file" || -L "/root/nginx/$file" ]] && continue
+    [[ "$existing" -eq 1 && "$file" == conf.d/* ]] && continue
+    cp -n "$staging/$file" "/root/nginx/$file" || return 1
+    created+=("$file")
+  done
+  if [[ "${#created[@]}" -eq 0 ]]; then
+    log "Nginx 模板文件已齐全，保留已有配置（网络模式: ${NGINX_DOCKER_NETWORK_MODE}）。"
+  else
+    log "已补齐 Nginx 缺失模板（${created[*]}），保留已有配置（网络模式: ${NGINX_DOCKER_NETWORK_MODE}）。"
+  fi
   return 0
-}
+)
 
 normalize_nginx_docker_network_mode() {
   local mode="${1:-}"
@@ -3276,17 +3640,49 @@ detect_nginx_docker_network_mode_from_compose() {
     return 1
   fi
 
-  if grep -Eq '^[[:space:]]*network_mode:[[:space:]]*host([[:space:]]*#.*)?$' "${nginx_compose_file}"; then
-    printf 'host'
-    return 0
-  fi
-
-  if grep -Eq '^[[:space:]]*ports:[[:space:]]*$' "${nginx_compose_file}"; then
-    printf 'bridge'
-    return 0
-  fi
-
-  return 1
+  awk '
+    /^[[:space:]]*(#|$)/ { next }
+    {
+      match($0, /^[[:space:]]*/)
+      indent = RLENGTH
+      line = substr($0, indent + 1)
+    }
+    indent == 0 {
+      in_services = (line ~ /^services:[[:space:]]*(#.*)?$/)
+      svc_indent = -1
+      in_nginx = 0
+      next
+    }
+    !in_services { next }
+    svc_indent < 0 {
+      svc_indent = indent
+    }
+    indent == svc_indent {
+      in_nginx = (line ~ /^nginx:[[:space:]]*(#.*)?$/)
+      next
+    }
+    indent < svc_indent {
+      in_services = 0
+      in_nginx = 0
+      next
+    }
+    in_nginx {
+      if (line ~ /^network_mode:[[:space:]]*["\047]?host["\047]?([[:space:]]*#.*)?$/) {
+        found_host = 1
+      } else if (line ~ /^ports:[[:space:]]*(#.*)?$/) {
+        found_ports = 1
+      }
+    }
+    END {
+      if (found_host) {
+        printf "host"
+      } else if (found_ports) {
+        printf "bridge"
+      } else {
+        exit 1
+      }
+    }
+  ' "${nginx_compose_file}"
 }
 
 resolve_nginx_docker_network_mode() {
@@ -3363,14 +3759,17 @@ nginx_container_managed_by_compose() {
   compose_project="$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' nginx 2>/dev/null || true)"
   compose_service="$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.service" }}' nginx 2>/dev/null || true)"
 
-  [[ "${compose_project}" == "nginx" && "${compose_service}" == "nginx" ]]
+  local compose_files
+  compose_files="$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project.config_files" }}' nginx 2>/dev/null)" || return 1
+  [[ "${compose_project}" == "nginx" && "${compose_service}" == "nginx" && "$compose_files" == /root/nginx/compose.yaml ]]
 }
 
 prepare_nginx_dirs() {
   require_root || return 1
 
+  resolve_nginx_docker_network_mode || return 1
+
   mkdir -p /root/nginx/log /root/nginx/conf.d /root/nginx/html /www/ssl /root/cert || return 1
-  touch /root/nginx/nginx.conf || return 1
   write_nginx_template_files || return 1
   log "Nginx 目录初始化完成。"
   return 0
@@ -3378,6 +3777,7 @@ prepare_nginx_dirs() {
 
 deploy_nginx_docker() {
   require_root || return 1
+  local replace_container=0 existing_mode="" compose_services=""
 
   if ! command -v docker >/dev/null 2>&1; then
     log "未检测到 Docker，先尝试安装..."
@@ -3389,18 +3789,17 @@ deploy_nginx_docker() {
     return 1
   fi
 
-  prepare_nginx_dirs || return 1
+  local containers
+  containers="$(docker ps -a --format '{{.Names}}')" || return 1
 
-  if docker ps -a --format '{{.Names}}' | grep -Fxq "nginx"; then
+  if printf '%s\n' "$containers" | grep -Fxq "nginx"; then
     if nginx_container_managed_by_compose; then
-      log "检测到现有 nginx 已由 compose 管理，将按 ${NGINX_DOCKER_NETWORK_MODE} 网络模式更新部署。"
+      log "检测到现有 nginx 属于当前 Compose 项目，将保留配置并更新服务。"
     elif [[ "${FORCE_REPLACE_NGINX}" -eq 1 ]]; then
-      docker rm -f nginx >/dev/null 2>&1 || return 1
-      log "已强制替换旧 nginx 容器。"
-    elif [[ -t 0 ]]; then
+      replace_container=1
+    elif [[ "${NO_REPLACE_NGINX}" -eq 0 && -t 0 ]]; then
       if prompt_yes_no "检测到已存在 nginx 容器，是否替换？" "N"; then
-        docker rm -f nginx >/dev/null 2>&1 || return 1
-        log "已移除旧 nginx 容器。"
+        replace_container=1
       else
         warn "你选择了不替换现有 nginx 容器，本次部署已跳过。"
         return 1
@@ -3411,7 +3810,25 @@ deploy_nginx_docker() {
     fi
   fi
 
-  run_nginx_compose up -d --force-recreate --remove-orphans || return 1
+  existing_mode="$(detect_nginx_docker_network_mode_from_compose || true)"
+  if [[ -f /root/nginx/compose.yaml && -n "$NGINX_DOCKER_NETWORK_MODE" && "$existing_mode" != "$NGINX_DOCKER_NETWORK_MODE" ]]; then
+    warn "已有 compose.yaml 保持原样；请先人工调整网络模式后再部署。"
+    return 1
+  fi
+  prepare_nginx_dirs || return 1
+  compose_services="$(run_nginx_compose config --services)" || return 1
+  if ! grep -Fxq nginx <<< "$compose_services"; then
+    warn "当前 compose.yaml 缺少 nginx 服务，已停止部署。"
+    return 1
+  fi
+  if [[ "$replace_container" -eq 1 ]]; then
+    if ! run_nginx_compose run --rm -T --no-deps --entrypoint nginx nginx -t; then
+      warn "Nginx 配置预检失败，已取消替换现有容器。"
+      return 1
+    fi
+    docker rm -f nginx >/dev/null 2>&1 || return 1
+  fi
+  run_nginx_compose up -d nginx || return 1
 
   if docker ps --format '{{.Names}}' | grep -Fxq "nginx"; then
     log "Nginx Docker Compose 服务已启动（网络模式: ${NGINX_DOCKER_NETWORK_MODE}）。"
@@ -3459,8 +3876,7 @@ run_task() {
   local rc=0
 
   log "开始: ${label}"
-  "$@"
-  rc=$?
+  "$@" && rc=0 || rc=$?
   if [[ "${rc}" -eq 0 ]]; then
     log "完成: ${label}"
     return 0
@@ -3503,6 +3919,13 @@ prompt_optional() {
   local input=""
   read -r -p "${prompt}: " input
   printf '%s' "${input}"
+}
+
+prompt_cf_token() {
+  local input=""
+  read -r -s -p "Cloudflare API Token（输入隐藏，回车保留已有值）: " input || return 1
+  printf '\n' >&2
+  printf '%s' "${input:-${CF_TOKEN}}"
 }
 
 prompt_yes_no() {
@@ -3559,10 +3982,13 @@ run_selected_tasks() {
   if [[ "${RUN_SELF_SIGNED}" -eq 1 ]]; then
     run_task "生成自签证书" generate_self_signed_cert
   fi
+  if [[ "${RUN_CF_REPAIR}" -eq 1 ]]; then
+    run_task "迁移 Cloudflare 证书凭据" repair_cf_credentials
+  fi
   if [[ "${RUN_CF_CERT}" -eq 1 ]]; then
     run_task "申请 Cloudflare 泛域名证书" issue_cf_cert
   fi
-  if [[ "${RUN_NGINX_DIRS}" -eq 1 ]]; then
+  if [[ "${RUN_NGINX_DIRS}" -eq 1 && "${RUN_NGINX_DOCKER}" -eq 0 ]]; then
     run_task "初始化 Nginx 目录并写入配置文件" prepare_nginx_dirs
   fi
   if [[ "${RUN_NGINX_DOCKER}" -eq 1 ]]; then
@@ -3583,6 +4009,7 @@ run_guided_setup() {
   local enable_acme_flow=0
   local issue_domain_cert=0
   local install_cert_after_nginx=0
+  local guided_ssh_port=""
 
   clear_screen
   echo "============================================="
@@ -3602,7 +4029,15 @@ run_guided_setup() {
   echo "请填写参数（直接回车使用默认值）。"
   echo ""
 
-  SSH_PORT="$(prompt_with_default "SSH 端口" "${SSH_PORT}")"
+  if [[ "$SSH_PORT_EXPLICIT" -eq 1 ]]; then
+    SSH_PORT="$(prompt_with_default "SSH 端口" "$SSH_PORT")"
+  else
+    guided_ssh_port="$(prompt_optional "SSH 端口（留空自动探测）")"
+    if [[ -n "${guided_ssh_port//[[:space:]]/}" ]]; then
+      SSH_PORT="$guided_ssh_port"
+      SSH_PORT_EXPLICIT=1
+    fi
+  fi
   ALLOW_IPS="$(prompt_optional "Fail2ban 额外白名单 IP/CIDR（可选）")"
   SELFSIGNED_CN="$(prompt_with_default "自签证书 CN" "${SELFSIGNED_CN}")"
   if prompt_yes_no "自签证书生成后，是否复制到 /www/ssl/selfsigned.cert.pem 和 /www/ssl/selfsigned.key.pem？" "Y"; then
@@ -3622,7 +4057,7 @@ run_guided_setup() {
     if prompt_yes_no "是否同时申请 Cloudflare 泛域名证书？" "N"; then
       issue_domain_cert=1
       DOMAIN="$(prompt_with_default "根域名" "${DOMAIN}")"
-      CF_TOKEN="$(prompt_with_default "Cloudflare API Token" "${CF_TOKEN}")"
+      CF_TOKEN="$(prompt_cf_token)" || return 1
       CF_ACCOUNT_ID="$(prompt_with_default "Cloudflare Account ID" "${CF_ACCOUNT_ID}")"
 
       if prompt_yes_no "是否在最后把域名证书安装到 /www/ssl 并重载 Nginx？" "Y"; then
@@ -3732,7 +4167,7 @@ EOF
         ;;
       7)
         DOMAIN="$(prompt_with_default "根域名" "${DOMAIN}")"
-        CF_TOKEN="$(prompt_with_default "Cloudflare API Token" "${CF_TOKEN}")"
+        CF_TOKEN="$(prompt_cf_token)" || return 1
         CF_ACCOUNT_ID="$(prompt_with_default "Cloudflare Account ID" "${CF_ACCOUNT_ID}")"
         if ! acme_installed; then
           ACME_EMAIL="$(prompt_with_default "acme.sh 邮箱（未安装时需要）" "${ACME_EMAIL}")"
@@ -3856,12 +4291,20 @@ parse_args() {
         RUN_ACME=1
         shift
         ;;
+      --repair-cf-credentials)
+        RUN_CF_REPAIR=1
+        shift
+        ;;
       --issue-cert)
         RUN_CF_CERT=1
         shift
         ;;
       --self-signed)
         RUN_SELF_SIGNED=1
+        shift
+        ;;
+      --force-self-signed)
+        FORCE_SELF_SIGNED=1
         shift
         ;;
       --no-copy-selfsigned)
@@ -3890,10 +4333,12 @@ parse_args() {
         ;;
       --force-replace-nginx)
         FORCE_REPLACE_NGINX=1
+        NO_REPLACE_NGINX=0
         shift
         ;;
       --no-replace-nginx)
         FORCE_REPLACE_NGINX=0
+        NO_REPLACE_NGINX=1
         shift
         ;;
       --with-ssh-key-login)
@@ -3999,7 +4444,7 @@ main() {
 
   if [[ "${RUN_GUIDED}" -eq 1 ]]; then
     run_guided_setup
-    return 0
+    return $?
   fi
 
   if ! any_task_selected; then
