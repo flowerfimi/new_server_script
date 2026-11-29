@@ -58,7 +58,8 @@ SSH_SERVER_IP="${SSH_SERVER_IP:-服务器公网IP}"
 CERT_INSTALL_DOMAIN="${CERT_INSTALL_DOMAIN:-}"
 CERT_INSTALL_KEY_FILE="${CERT_INSTALL_KEY_FILE:-}"
 CERT_INSTALL_FULLCHAIN_FILE="${CERT_INSTALL_FULLCHAIN_FILE:-}"
-CERT_RELOAD_CMD="${CERT_RELOAD_CMD:-docker exec nginx nginx -s reload}"
+DEFAULT_CERT_RELOAD_CMD="docker exec nginx nginx -s reload"
+CERT_RELOAD_CMD="${CERT_RELOAD_CMD:-$DEFAULT_CERT_RELOAD_CMD}"
 NGINX_DOCKER_NETWORK_MODE="${NGINX_DOCKER_NETWORK_MODE:-}"
 
 RUN_GUIDED=0
@@ -151,7 +152,7 @@ usage() {
   --cert-domain <domain>     安装证书时使用的域名（默认: 优先使用已签发/当前 DOMAIN）
   --cert-key-file <path>     安装证书时的 --key-file 输出路径
   --cert-fullchain-file <p>  安装证书时的 --fullchain-file 输出路径
-  --cert-reloadcmd <cmd>     安装证书时的 --reloadcmd（默认: docker exec nginx nginx -s reload）
+  --cert-reloadcmd <cmd>     nginx 容器运行时的重载命令（默认: docker exec nginx nginx -s reload）
   -h, --help                 显示此帮助
 EOF
 }
@@ -2880,7 +2881,9 @@ collect_cert_install_inputs() {
   default_fullchain="/www/ssl/${CERT_INSTALL_DOMAIN}.cert.pem"
   CERT_INSTALL_KEY_FILE="$(prompt_with_default "私钥输出路径（--key-file）" "${default_key}")"
   CERT_INSTALL_FULLCHAIN_FILE="$(prompt_with_default "证书输出路径（--fullchain-file）" "${default_fullchain}")"
-  CERT_RELOAD_CMD="$(prompt_with_default "重载命令（--reloadcmd）" "${CERT_RELOAD_CMD}")"
+  if nginx_container_running; then
+    CERT_RELOAD_CMD="$(prompt_with_default "重载命令（--reloadcmd）" "${CERT_RELOAD_CMD}")"
+  fi
   return 0
 }
 
@@ -3071,18 +3074,96 @@ write_cert_reload_hook() {
   if ! cat > "$temp" <<'__CERT_RELOAD_HOOK__'
 #!/usr/bin/env bash
 set -uo pipefail
-domain="$1"; cert="$2"; custom="$3"
-docker exec nginx nginx -t || exit 1
-bash -c "$custom" || exit 1
+domain="$1"
+cert="$2"
+custom="$3"
+
+# An installed wildcard certificate can be ready for renewal before any sites use it.
+nginx_cert_hosts() {
+  awk -v domain="$1" -v relative="$2" '
+    function unquote(value) {
+      if (value ~ /^".*"$/ || value ~ /^\047.*\047$/) {
+        return substr(value, 2, length(value) - 2)
+      }
+      return value
+    }
+    function read_directive(directive, fields, count, i, name, prefix_length, path) {
+      sub(/^[[:space:]]+/, "", directive)
+      count = split(directive, fields, /[[:space:]]+/)
+      if (fields[1] == "ssl_certificate") {
+        path = unquote(fields[2])
+        if (path == "/etc/nginx/ssl/" relative || path == "ssl/" relative ||
+            path == "./ssl/" relative || index(path, "$")) {
+          verify = 1
+        }
+      } else if (fields[1] == "server_name") {
+        for (i = 2; i <= count; i++) {
+          name = tolower(unquote(fields[i]))
+          if (name == "*." domain || name == "." domain) {
+            hosts["acme-cert-check." domain] = 1
+          } else {
+            prefix_length = length(name) - length(domain) - 1
+            if (prefix_length > 0 && substr(name, prefix_length + 1) == "." domain &&
+                substr(name, 1, prefix_length) ~ /^[a-z0-9-]+$/) {
+              hosts[name] = 1
+            }
+          }
+        }
+      }
+    }
+    BEGIN { domain = tolower(domain) }
+    {
+      sub(/#.*/, "")
+      pending = pending " " $0
+      while (match(pending, /[;{}]/)) {
+        if (substr(pending, RSTART, 1) == ";") {
+          read_directive(substr(pending, 1, RSTART - 1))
+        }
+        pending = substr(pending, RSTART + 1)
+      }
+    }
+    END {
+      if (verify) {
+        print domain
+        for (host in hosts) print host
+      }
+    }
+  '
+}
+
+hosts=("$domain")
+ssl_dir="/www/ssl/"
+relative="${cert#"$ssl_dir"}"
+if [[ "$cert" == "$ssl_dir"* && "$relative" =~ ^[a-zA-Z0-9._/-]+$ ]]; then
+  # -T tests the config and dumps it; keep the dump off the terminal.
+  config="$(docker exec nginx nginx -T)" || exit 1
+  names="$(printf '%s\n' "$config" | nginx_cert_hosts "$domain" "$relative")" || exit 1
+  if [[ -n "$names" ]]; then
+    mapfile -t hosts <<< "$names"
+  else
+    hosts=()
+  fi
+else
+  docker exec nginx nginx -t || exit 1
+fi
+
 expected="$(openssl x509 -in "$cert" -noout -fingerprint -sha256)" || exit 1
 [[ -n "$expected" ]] || exit 1
+bash -c "$custom" || exit 1
+if [[ "${#hosts[@]}" -eq 0 ]]; then
+  printf '正式证书已保存为备用，续期会更新证书文件并重载 Nginx: %s\n' "$domain"
+  exit 0
+fi
+
 for attempt in 1 2 3 4 5; do
-  actual="$(timeout 10 openssl s_client -connect 127.0.0.1:443 -servername "$domain" </dev/null 2>/dev/null |
-    openssl x509 -noout -fingerprint -sha256 2>/dev/null)" || actual=""
-  if [[ "$actual" == "$expected" ]]; then
-    printf 'Nginx 已加载目标证书: %s\n' "$domain"
-    exit 0
-  fi
+  for host in "${hosts[@]}"; do
+    actual="$(timeout 10 openssl s_client -connect 127.0.0.1:443 -servername "$host" </dev/null 2>/dev/null |
+      openssl x509 -noout -fingerprint -sha256 2>/dev/null)" || actual=""
+    if [[ "$actual" == "$expected" ]]; then
+      printf 'Nginx 已加载目标证书: %s\n' "$host"
+      exit 0
+    fi
+  done
   sleep 1
 done
 printf 'Nginx 实际证书与安装文件不一致，请检查站点、监听地址及端口。\n' >&2
@@ -3099,13 +3180,20 @@ __CERT_RELOAD_HOOK__
   printf -v CERT_VERIFIED_RELOAD_CMD 'bash %q %q %q %q' "$hook" "$1" "$2" "$3"
 }
 
+nginx_container_running() {
+  local running=""
+  command -v docker >/dev/null 2>&1 || return 1
+  running="$(docker container inspect --format '{{.State.Running}}' nginx 2>/dev/null)" || return 1
+  [[ "$running" == true ]]
+}
+
 install_domain_cert() {
   local acme_bin=""
   local install_domain=""
   local key_file=""
   local fullchain_file=""
   local reload_cmd=""
-  local -a cert_args=()
+  local -a cert_args=() reload_args=()
 
   require_root || return 1
 
@@ -3126,28 +3214,33 @@ install_domain_cert() {
   elif [[ ! -f "${HOME}/.acme.sh/${install_domain}/${install_domain}.conf" ]]; then
     warn "未找到目标证书配置。"; return 1
   fi
-  command -v openssl >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1 || {
-    warn "证书生效验证需要 openssl 和 timeout。"; return 1;
-  }
   key_file="${CERT_INSTALL_KEY_FILE:-/www/ssl/${install_domain}.key.pem}"
   fullchain_file="${CERT_INSTALL_FULLCHAIN_FILE:-/www/ssl/${install_domain}.cert.pem}"
-  reload_cmd="${CERT_RELOAD_CMD:-docker exec nginx nginx -s reload}"
+  reload_cmd="${CERT_RELOAD_CMD:-$DEFAULT_CERT_RELOAD_CMD}"
 
   mkdir -p "$(dirname "${key_file}")" || return 1
   mkdir -p "$(dirname "${fullchain_file}")" || return 1
 
-  write_cert_reload_hook "$install_domain" "$fullchain_file" "$reload_cmd" || return 1
+  if nginx_container_running; then
+    command -v openssl >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1 || {
+      warn "证书生效验证需要 openssl 和 timeout。"
+      return 1
+    }
+    write_cert_reload_hook "$install_domain" "$fullchain_file" "$reload_cmd" || return 1
+    reload_args=(--reloadcmd "$CERT_VERIFIED_RELOAD_CMD")
+  else
+    log "未检测到运行中的 nginx 容器。本次只安装证书文件，跳过重载命令。"
+  fi
   [[ ! -f "$key_file" ]] || chmod 600 "$key_file" || return 1
   backup_file_if_exists "$key_file" || return 1
   backup_file_if_exists "$fullchain_file" || return 1
   (
-  umask 077
-  [[ ! -f "$key_file" ]] || chmod 600 "$key_file" || exit 1
-  "${acme_bin}" --install-cert "${cert_args[@]}" \
-    --config-home "${HOME}/.acme.sh" --cert-home "${HOME}/.acme.sh" -d "${install_domain}" \
-    --key-file "${key_file}" \
-    --fullchain-file "${fullchain_file}" \
-    --reloadcmd "${CERT_VERIFIED_RELOAD_CMD}"
+    umask 077
+    "${acme_bin}" --install-cert "${cert_args[@]}" \
+      --config-home "${HOME}/.acme.sh" --cert-home "${HOME}/.acme.sh" -d "${install_domain}" \
+      --key-file "${key_file}" \
+      --fullchain-file "${fullchain_file}" \
+      "${reload_args[@]}"
   ) || return 1
   chmod 600 "$key_file" || return 1
 
@@ -3158,6 +3251,13 @@ install_domain_cert() {
 
   log "证书安装完成: domain=${install_domain}, key=${key_file}, cert=${fullchain_file}"
   return 0
+}
+
+install_issued_cert_with_defaults() {
+  local CERT_INSTALL_DOMAIN="$1"
+  local CERT_INSTALL_KEY_FILE="" CERT_INSTALL_FULLCHAIN_FILE=""
+  local CERT_RELOAD_CMD="$DEFAULT_CERT_RELOAD_CMD"
+  install_domain_cert
 }
 
 self_signed_cert_pair_valid() {
@@ -3952,7 +4052,22 @@ prompt_yes_no() {
   done
 }
 
+run_interactive_cf_cert_tasks() {
+  local install_after_issue=0
+  if prompt_yes_no "申请成功后是否按默认路径安装证书（nginx 容器运行时会重载）？" "Y"; then
+    install_after_issue=1
+  fi
+
+  FAILURES=()
+  run_task "申请 Cloudflare 泛域名证书" issue_cf_cert
+  if [[ "$install_after_issue" -eq 1 && "${#FAILURES[@]}" -eq 0 ]]; then
+    run_task "配置域名证书到 /www/ssl" install_issued_cert_with_defaults "$DOMAIN"
+  fi
+  print_summary
+}
+
 run_selected_tasks() {
+  local failures_before=0 cert_install_ready=1
   if [[ "${RUN_CF_CERT}" -eq 1 ]]; then
     RUN_ACME=1
   fi
@@ -3986,16 +4101,24 @@ run_selected_tasks() {
     run_task "迁移 Cloudflare 证书凭据" repair_cf_credentials
   fi
   if [[ "${RUN_CF_CERT}" -eq 1 ]]; then
+    failures_before="${#FAILURES[@]}"
     run_task "申请 Cloudflare 泛域名证书" issue_cf_cert
+    [[ "${#FAILURES[@]}" -eq "$failures_before" ]] || cert_install_ready=0
   fi
   if [[ "${RUN_NGINX_DIRS}" -eq 1 && "${RUN_NGINX_DOCKER}" -eq 0 ]]; then
     run_task "初始化 Nginx 目录并写入配置文件" prepare_nginx_dirs
   fi
   if [[ "${RUN_NGINX_DOCKER}" -eq 1 ]]; then
+    failures_before="${#FAILURES[@]}"
     run_task "部署 Nginx Docker Compose 服务" deploy_nginx_docker
+    [[ "${#FAILURES[@]}" -eq "$failures_before" ]] || cert_install_ready=0
   fi
   if [[ "${RUN_INSTALL_CERT}" -eq 1 ]]; then
-    run_task "配置域名证书到 /www/ssl" install_domain_cert
+    if [[ "$cert_install_ready" -eq 1 ]]; then
+      run_task "配置域名证书到 /www/ssl" install_domain_cert
+    else
+      warn "证书申请或 Nginx 部署未完成，已跳过本次证书安装。"
+    fi
   fi
   if [[ "${RUN_SSH_KEY_LOGIN}" -eq 1 ]]; then
     run_task "配置 SSH 密钥登录" run_ssh_key_login_script
@@ -4010,6 +4133,7 @@ run_guided_setup() {
   local issue_domain_cert=0
   local install_cert_after_nginx=0
   local guided_ssh_port=""
+  local failures_before=0 cert_install_ready=1
 
   clear_screen
   echo "============================================="
@@ -4060,12 +4184,8 @@ run_guided_setup() {
       CF_TOKEN="$(prompt_cf_token)" || return 1
       CF_ACCOUNT_ID="$(prompt_with_default "Cloudflare Account ID" "${CF_ACCOUNT_ID}")"
 
-      if prompt_yes_no "是否在最后把域名证书安装到 /www/ssl 并重载 Nginx？" "Y"; then
+      if prompt_yes_no "是否在最后按默认路径安装本次申请的证书（nginx 容器运行时会重载）？" "Y"; then
         install_cert_after_nginx=1
-        if ! collect_cert_install_inputs "${DOMAIN}"; then
-          warn "证书安装参数输入失败，将跳过步骤 9。"
-          install_cert_after_nginx=0
-        fi
       fi
     else
       warn "你选择了不申请域名证书，本次将跳过“配置证书”。"
@@ -4086,13 +4206,21 @@ run_guided_setup() {
   run_task "6. 申请自签名证书" generate_self_signed_cert
 
   if [[ "${enable_acme_flow}" -eq 1 && "${issue_domain_cert}" -eq 1 ]]; then
+    failures_before="${#FAILURES[@]}"
     run_task "7. 申请域名证书" issue_cf_cert
+    [[ "${#FAILURES[@]}" -eq "$failures_before" ]] || cert_install_ready=0
   fi
 
+  failures_before="${#FAILURES[@]}"
   run_task "8. 在 Docker 中配置 Nginx" deploy_nginx_docker
+  [[ "${#FAILURES[@]}" -eq "$failures_before" ]] || cert_install_ready=0
 
   if [[ "${enable_acme_flow}" -eq 1 && "${issue_domain_cert}" -eq 1 && "${install_cert_after_nginx}" -eq 1 ]]; then
-    run_task "9. 配置域名证书到 /www/ssl" install_domain_cert
+    if [[ "$cert_install_ready" -eq 1 ]]; then
+      run_task "9. 配置域名证书到 /www/ssl" install_issued_cert_with_defaults "$DOMAIN"
+    else
+      warn "证书申请或 Nginx 部署未完成，已跳过本次证书安装。"
+    fi
   fi
 
   print_summary
@@ -4172,9 +4300,7 @@ EOF
         if ! acme_installed; then
           ACME_EMAIL="$(prompt_with_default "acme.sh 邮箱（未安装时需要）" "${ACME_EMAIL}")"
         fi
-        FAILURES=()
-        run_task "申请 Cloudflare 泛域名证书" issue_cf_cert
-        print_summary
+        run_interactive_cf_cert_tasks
         pause_return
         ;;
       8)

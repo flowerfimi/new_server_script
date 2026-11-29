@@ -49,6 +49,8 @@ bash server-configuration.sh --guided
 8. 部署 Nginx
 9. 安装已申请证书到 `/www/ssl`（可选）
 
+选择申请域名证书时，引导式流程默认在签发和 Nginx 部署成功后按该域名的默认路径安装证书。输入 `n` 可只申请。选择其他证书或自定义路径请使用菜单 `9`。
+
 SSH 密钥登录是菜单 `10`，不在引导式内。
 
 引导式配置的 SSH 端口留空时会自动探测。若已传入 `--ssh-port`，回车沿用该值。
@@ -146,6 +148,8 @@ bash server-configuration.sh --with-nginx-docker --force-replace-nginx
 
 ### 申请正式证书
 
+交互菜单 `7` 默认在签发成功后自动安装证书到 `/www/ssl`，输入 `n` 可只申请。检测到运行中的 `nginx` 容器时会登记续期重载，站点尚未引用的证书也可先安装备用。
+
 ```bash
 bash server-configuration.sh \
   --issue-cert \
@@ -186,6 +190,18 @@ unset CF_TOKEN
 
 ### 安装已申请证书到 `/www/ssl`
 
+新服务器可在同一条命令中申请并安装正式证书。默认站点先使用自签证书，后续业务站点可共用已安装的正式证书：
+
+```bash
+bash server-configuration.sh \
+  --with-docker --self-signed --with-nginx-docker --no-replace-nginx \
+  --issue-cert --install-issued-cert \
+  --acme-email you@example.com --domain example.com \
+  --cf-token YOUR_CF_TOKEN --cf-account-id YOUR_CF_ACCOUNT_ID
+```
+
+仅安装已签发的证书时，可用菜单 `9` 或以下命令：
+
 ```bash
 bash server-configuration.sh \
   --install-issued-cert \
@@ -195,10 +211,10 @@ bash server-configuration.sh \
   --cert-reloadcmd "docker exec nginx nginx -s reload"
 ```
 
-安装时优先选择已有 ECC 证书，备份目标文件并将私钥权限设为 `600`。
-持久化的续期钩子先执行 `nginx -t`，通过后执行 reloadcmd，再通过本机 `127.0.0.1:443`、目标域名 SNI 核对实际证书指纹。
-配置检查、reload 或指纹核验失败都会返回失败；默认核验要求目标站点已配置且可通过上述监听地址访问。
-自定义 reloadcmd 同样经过这些检查。钩子位于 `${HOME}/.acme.sh/nginx-cert-reload.sh`，自动续期继续使用它。
+安装时优先选择已有 ECC 证书，备份目标文件并将私钥权限设为 `600`。单独安装 acme.sh 无需部署 Nginx。
+若未检测到运行中的 `nginx` 容器，证书安装与续期仍会更新目标文件，acme.sh 不保留重载命令。部署 Nginx 并配置站点后，可再次运行证书安装以登记重载命令。
+若容器正在运行，续期钩子先校验 Nginx 配置，再执行重载。使用默认挂载时，尚未被站点引用的正式证书会保存为备用；开始引用后，钩子会通过本机 `127.0.0.1:443` 检查根域名或配置中匹配的子域名实际提供的证书。
+配置检查、重载或应执行的指纹核验失败均返回失败。自定义安装路径仍按 `--cert-domain` 在该地址核验。钩子位于 `${HOME}/.acme.sh/nginx-cert-reload.sh`，自动续期继续使用它。
 
 ## 自动探测
 
