@@ -67,6 +67,8 @@ COPY_SELFSIGNED_TO_WWWSSL=1
 FORCE_SELF_SIGNED=0
 FORCE_REPLACE_NGINX=0
 NO_REPLACE_NGINX=0
+CONFIGURE_NGINX_LOGROTATE=1
+NGINX_LOGROTATE_FILE="/etc/logrotate.d/nginx"
 FAILURES=()
 
 log() {
@@ -133,6 +135,8 @@ usage() {
   --nginx-host-network       部署 Nginx 时使用 host 网络
   --force-replace-nginx      部署 Nginx 时强制替换同名容器 nginx
   --no-replace-nginx         部署 Nginx 时不替换同名容器（默认）
+  --nginx-logrotate          部署 Nginx 时配置日志自动轮转（默认: 每周或满 100M 切分，保留 365 天）
+  --no-nginx-logrotate       部署 Nginx 时不配置日志自动轮转
   --with-ssh-key-login       配置 SSH 密钥登录
   --install-issued-cert      安装已申请的域名证书到 /www/ssl 并执行 reloadcmd
   --no-copy-selfsigned       自签证书只生成在 /root/cert，不复制到 /www/ssl
@@ -407,8 +411,6 @@ write_default_fail2ban_manager() {
 #   8. 退出脚本
 # ========================================
 
-set -e
-
 # --- 配置 ---
 JAIL_NAME="sshd"
 JAIL_LOCAL="/etc/fail2ban/jail.local"
@@ -609,7 +611,7 @@ get_ip_remaining() {
     local ip=$1
     local now_ts=$(date +%s)
 
-    local log_entry=$(grep " Ban $ip" "$LOG_FILE" 2>/dev/null | grep -v "Restore" | tail -1)
+    local log_entry=$(awk -v ip="$ip" '!/Restore/ && $(NF-1) == "Ban" && $NF == ip' "$LOG_FILE" 2>/dev/null | tail -1)
     if [ -z "$log_entry" ]; then
         echo "未知 (无法从日志找到封禁记录)"
         return
@@ -625,6 +627,7 @@ get_ip_remaining() {
     local base_bantime=31536000
     local increment="false"
     local factor=2
+    local maxtime=157680000
 
     if [ -f "$JAIL_LOCAL" ]; then
         local config_bantime=$(grep -E "^\s*bantime\s*=" "$JAIL_LOCAL" | awk '{print $3}' | tail -n 1)
@@ -639,6 +642,10 @@ get_ip_remaining() {
         if [[ "$config_factor" =~ ^[0-9]+$ ]]; then
             factor=$config_factor
         fi
+        local config_maxtime=$(grep -E "^\s*bantime.maxtime\s*=" "$JAIL_LOCAL" | awk '{print $3}' | tail -n 1)
+        if [[ "$config_maxtime" =~ ^[0-9]+$ ]]; then
+            maxtime=$config_maxtime
+        fi
     fi
 
     if [ "$base_bantime" = "-1" ]; then
@@ -648,10 +655,15 @@ get_ip_remaining() {
 
     local final_bantime=$base_bantime
     if [ "$increment" == "true" ]; then
-        local ban_count=$(grep " Ban $ip" "$LOG_FILE" 2>/dev/null | grep -v "Restore" | wc -l)
+        local ban_count=$(awk -v ip="$ip" '!/Restore/ && $(NF-1) == "Ban" && $NF == ip { c++ } END { print c+0 }' "$LOG_FILE" 2>/dev/null)
         if [ "$ban_count" -gt 1 ]; then
             for ((i=1; i<ban_count; i++)); do
+                if [ "$final_bantime" -ge "$maxtime" ]; then
+                    final_bantime=$maxtime
+                    break
+                fi
                 final_bantime=$((final_bantime * factor))
+                [ "$final_bantime" -gt "$maxtime" ] && final_bantime=$maxtime
             done
         fi
     fi
@@ -829,13 +841,17 @@ attack_stats_total() {
         | awk '{printf "    %-15s %s 次\n", $2, $1}'
 }
 
-# 辅助函数：读取所有日志文件（包括压缩文件）
+# 辅助函数：按从旧到新顺序读取所有日志文件（包括压缩归档，主日志排最后）
 _read_all_logs() {
-    for logfile in $LOG_FILES; do
+    local logfile
+    while IFS= read -r logfile; do
         if [ -f "$logfile" ]; then
             read_log_file "$logfile"
         fi
-    done
+    done < <(ls -1tr $LOG_FILES 2>/dev/null | grep -Fxv "$LOG_FILE" || true)
+    if [ -f "$LOG_FILE" ]; then
+        read_log_file "$LOG_FILE"
+    fi
 }
 
 # 7. 查看详细封禁列表
@@ -901,7 +917,7 @@ _get_ip_sortable_info() {
     local now_ts=$(date +%s)
 
     # 从所有日志文件中搜索最后一条Ban记录
-    local log_entry=$(_read_all_logs | grep " Ban $ip" | grep -v "Restore" | tail -1)
+    local log_entry=$(_read_all_logs | awk -v ip="$ip" '!/Restore/ && $(NF-1) == "Ban" && $NF == ip' | tail -1)
     [ -z "$log_entry" ] && return
 
     local ban_datetime=$(echo "$log_entry" | awk '{print $1" "$2}' | cut -d',' -f1)
@@ -911,6 +927,7 @@ _get_ip_sortable_info() {
     local base_bantime=31536000
     local increment="false"
     local factor=2
+    local maxtime=157680000
 
     if [ -f "$JAIL_LOCAL" ]; then
         local config_bantime=$(grep -E "^\s*bantime\s*=" "$JAIL_LOCAL" | awk '{print $3}' | tail -n 1)
@@ -919,6 +936,8 @@ _get_ip_sortable_info() {
         [[ "$config_increment" == "true" ]] && increment="true"
         local config_factor=$(grep -E "^\s*bantime.factor\s*=" "$JAIL_LOCAL" | awk '{print $3}' | tail -n 1)
         [[ "$config_factor" =~ ^[0-9]+$ ]] && factor=$config_factor
+        local config_maxtime=$(grep -E "^\s*bantime.maxtime\s*=" "$JAIL_LOCAL" | awk '{print $3}' | tail -n 1)
+        [[ "$config_maxtime" =~ ^[0-9]+$ ]] && maxtime=$config_maxtime
     fi
 
     if [ "$base_bantime" = "-1" ]; then
@@ -929,10 +948,15 @@ _get_ip_sortable_info() {
     local final_bantime=$base_bantime
     if [ "$increment" == "true" ]; then
         # 从所有日志文件中统计Ban次数
-        local ban_count=$(_read_all_logs | grep " Ban $ip" | grep -v "Restore" | wc -l)
+        local ban_count=$(_read_all_logs | awk -v ip="$ip" '!/Restore/ && $(NF-1) == "Ban" && $NF == ip { c++ } END { print c+0 }')
         if [ "$ban_count" -gt 1 ]; then
             for ((i=1; i<ban_count; i++)); do
+                if [ "$final_bantime" -ge "$maxtime" ]; then
+                    final_bantime=$maxtime
+                    break
+                fi
                 final_bantime=$((final_bantime * factor))
+                [ "$final_bantime" -gt "$maxtime" ] && final_bantime=$maxtime
             done
         fi
     fi
@@ -947,36 +971,38 @@ _get_ip_sortable_info() {
 
 # --- 主菜单 ---
 show_menu() {
-    clear
-    echo "============================================="
-    echo "      Fail2Ban SSH 防护一键管理脚本 (v2.0)"
-    echo "============================================="
-    echo " 1. 安装并配置 Fail2Ban"
-    echo " 2. 查看 SSH 防护状态"
-    echo " 3. 查看 Fail2Ban 日志尾部"
-    echo " 4. 重启 Fail2Ban 服务"
-    echo " 5. 今日攻击统计"
-    echo " 6. 历史累计攻击统计"
-    echo " 7. 查看详细封禁列表"
-    echo " 8. 退出脚本"
-    echo "---------------------------------------------"
-    read -p "请输入选项 [1-8]: " choice
+    local choice=""
+    while true; do
+        clear
+        echo "============================================="
+        echo "      Fail2Ban SSH 防护一键管理脚本 (v2.0)"
+        echo "============================================="
+        echo " 1. 安装并配置 Fail2Ban"
+        echo " 2. 查看 SSH 防护状态"
+        echo " 3. 查看 Fail2Ban 日志尾部"
+        echo " 4. 重启 Fail2Ban 服务"
+        echo " 5. 今日攻击统计"
+        echo " 6. 历史累计攻击统计"
+        echo " 7. 查看详细封禁列表"
+        echo " 8. 退出脚本"
+        echo "---------------------------------------------"
+        read -r -p "请输入选项 [1-8]: " choice || exit 0
 
-    case "$choice" in
-        1) install_fail2ban ;;
-        2) view_status ;;
-        3) view_logs ;;
-        4) restart_service ;;
-        5) attack_stats_today ;;
-        6) attack_stats_total ;;
-        7) view_detailed_ban_list ;;
-        8) echo "退出脚本。"; exit 0 ;;
-        *) echo "无效选项，请输入 1-8 之间的数字。"; sleep 1 ;;
-    esac
+        case "$choice" in
+            1) install_fail2ban || true ;;
+            2) view_status || true ;;
+            3) view_logs || true ;;
+            4) restart_service || true ;;
+            5) attack_stats_today || true ;;
+            6) attack_stats_total || true ;;
+            7) view_detailed_ban_list || true ;;
+            8) echo "退出脚本。"; exit 0 ;;
+            *) echo "无效选项，请输入 1-8 之间的数字。"; sleep 1; continue ;;
+        esac
 
-    echo ""
-    read -p "按 Enter 键返回主菜单..."
-    show_menu
+        echo ""
+        read -r -p "按 Enter 键返回主菜单..." _ || exit 0
+    done
 }
 
 # --- 脚本入口 ---
@@ -1275,6 +1301,9 @@ validate_or_clear_loaded_state() {
 ensure_service_installed() {
     require_command systemctl "systemctl" || return 1
 
+    touch "$PERSIST_FILE" || return 1
+    chmod 600 "$PERSIST_FILE" || return 1
+
     if [[ ! -f "/etc/systemd/system/$SERVICE_NAME" ]]; then
         log_info "正在安装开机自启服务..."
         cat > "/etc/systemd/system/$SERVICE_NAME" <<EOF
@@ -1285,16 +1314,14 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash -c 'while read iface ip; do ip addr add \$ip dev \$iface 2>/dev/null || true; done < $PERSIST_FILE'
+ExecStart=/bin/bash -c '[[ -f "$PERSIST_FILE" ]] || exit 0; while read -r iface ip _; do [[ -n "\$iface" && -n "\$ip" ]] && ip addr add "\$ip" dev "\$iface" 2>/dev/null || true; done < "$PERSIST_FILE"'
 RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
 EOF
-        systemctl daemon-reload
-        systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
-        systemctl start "$SERVICE_NAME" >/dev/null 2>&1
-        touch "$PERSIST_FILE"
+        systemctl daemon-reload || return 1
+        systemctl enable --now "$SERVICE_NAME" >/dev/null 2>&1 || return 1
         log_info "服务安装完成。"
     fi
 }
@@ -1501,7 +1528,7 @@ add_ipv6() {
     local is_persist=0
     if [[ "$mode_choice" == "2" ]]; then
         is_persist=1
-        ensure_service_installed
+        ensure_service_installed || return 1
     else
         log_info "已选择：临时模式"
     fi
@@ -2296,7 +2323,7 @@ merge_authorized_key() (
   [[ ! -L "$target" ]] || { warn "authorized_keys 为符号链接，请人工核对。"; return 1; }
   fingerprint="$(ssh-keygen -lf "$pub" 2>/dev/null | awk '{print $2}')" || return 1
   [[ -n "$fingerprint" && "$fingerprint" != *$'\n'* ]] || return 1
-  if [[ -f "$target" ]] && ssh-keygen -lf "$target" 2>/dev/null | awk '{print $2}' | grep -Fxq "$fingerprint"; then
+  if [[ -f "$target" ]] && ssh-keygen -lf "$target" 2>/dev/null | awk -v fp="$fingerprint" '$2 == fp { found=1 } END { exit !found }'; then
     chmod 600 "$target" || return 1
     log "authorized_keys 中已存在该公钥，跳过追加。"
     return 0
@@ -2651,7 +2678,8 @@ apply_tcp_tuning() {
     return 1
   fi
 
-  apt-get -o DPkg::Lock::Timeout="${APT_LOCK_TIMEOUT}" install ca-certificates wget -y || return 1
+  detect_pkg_manager || return 1
+  install_packages ca-certificates wget || return 1
   update-ca-certificates || return 1
 
   wget -O /tmp/tcpx.sh "https://github.com/ylx2016/Linux-NetSpeed/raw/master/tcpx.sh" || return 1
@@ -3181,10 +3209,10 @@ __CERT_RELOAD_HOOK__
 }
 
 nginx_container_running() {
-  local running=""
+  local status=""
   command -v docker >/dev/null 2>&1 || return 1
-  running="$(docker container inspect --format '{{.State.Running}}' nginx 2>/dev/null)" || return 1
-  [[ "$running" == true ]]
+  status="$(docker container inspect --format '{{.State.Status}}' nginx 2>/dev/null)" || return 1
+  [[ "$status" == "running" ]]
 }
 
 install_domain_cert() {
@@ -3875,6 +3903,112 @@ prepare_nginx_dirs() {
   return 0
 }
 
+prompt_nginx_logrotate() {
+  local default_choice="Y"
+  if [[ "${CONFIGURE_NGINX_LOGROTATE}" -eq 0 ]]; then
+    default_choice="N"
+  fi
+
+  if prompt_yes_no "部署 Nginx 时，是否配置日志自动轮转（/etc/logrotate.d/nginx：每周或满 100M 切分、压缩并保留 365 天）？" "${default_choice}"; then
+    CONFIGURE_NGINX_LOGROTATE=1
+  else
+    CONFIGURE_NGINX_LOGROTATE=0
+  fi
+}
+
+configure_nginx_logrotate() {
+  require_root || return 1
+
+  local tmp_file="" backup_path="" docker_bin="" had_existing=0 target_dir=""
+
+  if ! command -v logrotate >/dev/null 2>&1; then
+    log "未检测到 logrotate，正在安装..."
+    detect_pkg_manager || return 1
+    install_packages logrotate || return 1
+  fi
+
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    if systemctl list-unit-files logrotate.timer 2>/dev/null | grep -q '^logrotate\.timer'; then
+      systemctl enable --now logrotate.timer >/dev/null 2>&1 || warn "启用 logrotate.timer 失败，请手动检查定时轮转状态。"
+    fi
+  fi
+
+  docker_bin="$(command -v docker 2>/dev/null || true)"
+  [[ -n "${docker_bin}" ]] || docker_bin="/usr/bin/docker"
+
+  mkdir -p /root/nginx/log || return 1
+  target_dir="$(dirname "${NGINX_LOGROTATE_FILE}")"
+  mkdir -p "${target_dir}" || return 1
+
+  tmp_file="$(mktemp "/root/nginx/.logrotate-nginx.tmp.${TIMESTAMP}.XXXXXX")" || return 1
+  cat > "${tmp_file}" <<EOF
+/root/nginx/log/*.log {
+    su root root
+    weekly
+    maxsize 100M
+    maxage 365
+    rotate 400
+    missingok
+    notifempty
+    compress
+    delaycompress
+    dateext
+    dateformat -%Y%m%d-%H%M%S
+    create 0644 root root
+    sharedscripts
+    postrotate
+        ${docker_bin} exec nginx nginx -s reopen >/dev/null 2>&1 || true
+    endscript
+}
+EOF
+
+  if ! logrotate -d "${tmp_file}" >/dev/null 2>&1; then
+    rm -f -- "${tmp_file}"
+    warn "生成的 Nginx logrotate 配置预检未通过，已取消写入。"
+    return 1
+  fi
+
+  if [[ -f "${NGINX_LOGROTATE_FILE}" ]] && cmp -s "${tmp_file}" "${NGINX_LOGROTATE_FILE}"; then
+    rm -f -- "${tmp_file}"
+    chmod 0644 "${NGINX_LOGROTATE_FILE}" || return 1
+    log "Nginx 日志轮转配置已是最新: ${NGINX_LOGROTATE_FILE}"
+    return 0
+  fi
+
+  if [[ -f "${NGINX_LOGROTATE_FILE}" ]]; then
+    had_existing=1
+    backup_path="$(mktemp "/root/nginx/logrotate-nginx.bak.${TIMESTAMP}.XXXXXX")" || {
+      rm -f -- "${tmp_file}"
+      return 1
+    }
+    if ! cp -p -- "${NGINX_LOGROTATE_FILE}" "${backup_path}"; then
+      rm -f -- "${tmp_file}" "${backup_path}"
+      return 1
+    fi
+    log "已备份 ${NGINX_LOGROTATE_FILE} -> ${backup_path}"
+  fi
+
+  if ! install -m 0644 "${tmp_file}" "${NGINX_LOGROTATE_FILE}"; then
+    rm -f -- "${tmp_file}"
+    warn "写入 ${NGINX_LOGROTATE_FILE} 失败。"
+    return 1
+  fi
+  rm -f -- "${tmp_file}"
+
+  if ! logrotate -d "${NGINX_LOGROTATE_FILE}" >/dev/null 2>&1; then
+    warn "写入后的 ${NGINX_LOGROTATE_FILE} 校验失败，正在回滚..."
+    if [[ "${had_existing}" -eq 1 && -n "${backup_path}" && -f "${backup_path}" ]]; then
+      cp -p -- "${backup_path}" "${NGINX_LOGROTATE_FILE}" || true
+    else
+      rm -f -- "${NGINX_LOGROTATE_FILE}"
+    fi
+    return 1
+  fi
+
+  log "已配置 Nginx 日志自动轮转: ${NGINX_LOGROTATE_FILE}（weekly + maxsize 100M，最多保留 365 天）"
+  return 0
+}
+
 deploy_nginx_docker() {
   require_root || return 1
   local replace_container=0 existing_mode="" compose_services=""
@@ -3921,17 +4055,22 @@ deploy_nginx_docker() {
     warn "当前 compose.yaml 缺少 nginx 服务，已停止部署。"
     return 1
   fi
+  if ! run_nginx_compose run --rm -T --no-deps --entrypoint nginx nginx -t; then
+    warn "Nginx 配置预检失败，已停止部署。"
+    return 1
+  fi
   if [[ "$replace_container" -eq 1 ]]; then
-    if ! run_nginx_compose run --rm -T --no-deps --entrypoint nginx nginx -t; then
-      warn "Nginx 配置预检失败，已取消替换现有容器。"
-      return 1
-    fi
     docker rm -f nginx >/dev/null 2>&1 || return 1
   fi
   run_nginx_compose up -d nginx || return 1
 
-  if docker ps --format '{{.Names}}' | grep -Fxq "nginx"; then
+  if nginx_container_running && docker exec nginx nginx -t >/dev/null 2>&1; then
     log "Nginx Docker Compose 服务已启动（网络模式: ${NGINX_DOCKER_NETWORK_MODE}）。"
+    if [[ "${CONFIGURE_NGINX_LOGROTATE}" -eq 1 ]]; then
+      configure_nginx_logrotate || return 1
+    else
+      log "已按参数跳过 Nginx 日志自动轮转配置。"
+    fi
     return 0
   fi
 
@@ -4171,6 +4310,7 @@ run_guided_setup() {
     warn "你选择了不复制到 /www/ssl，默认 Nginx SSL 配置可能无法直接启动。"
   fi
   prompt_nginx_docker_network_mode || return 1
+  prompt_nginx_logrotate
 
   if prompt_yes_no "是否启用 ACME 域名证书流程（安装 acme.sh / 申请域名证书 / 配置证书）？" "N"; then
     enable_acme_flow=1
@@ -4309,6 +4449,7 @@ EOF
           pause_return
           continue
         }
+        prompt_nginx_logrotate
         FAILURES=()
         run_task "部署 Nginx Docker Compose 服务" deploy_nginx_docker
         print_summary
@@ -4465,6 +4606,14 @@ parse_args() {
       --no-replace-nginx)
         FORCE_REPLACE_NGINX=0
         NO_REPLACE_NGINX=1
+        shift
+        ;;
+      --nginx-logrotate)
+        CONFIGURE_NGINX_LOGROTATE=1
+        shift
+        ;;
+      --no-nginx-logrotate)
+        CONFIGURE_NGINX_LOGROTATE=0
         shift
         ;;
       --with-ssh-key-login)

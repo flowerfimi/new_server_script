@@ -643,7 +643,7 @@ merge_authorized_key() (
   [[ ! -L "$target" ]] || { warn "authorized_keys 为符号链接，请人工核对。"; return 1; }
   fingerprint="$(ssh-keygen -lf "$pub" 2>/dev/null | awk '{print $2}')" || return 1
   [[ -n "$fingerprint" && "$fingerprint" != *$'\n'* ]] || return 1
-  if [[ -f "$target" ]] && ssh-keygen -lf "$target" 2>/dev/null | awk '{print $2}' | grep -Fxq "$fingerprint"; then
+  if [[ -f "$target" ]] && ssh-keygen -lf "$target" 2>/dev/null | awk -v fp="$fingerprint" '$2 == fp { found=1 } END { exit !found }'; then
     chmod 600 "$target" || return 1
     log "authorized_keys 中已存在该公钥，跳过追加。"
     return 0

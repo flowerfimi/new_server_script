@@ -284,6 +284,9 @@ validate_or_clear_loaded_state() {
 ensure_service_installed() {
     require_command systemctl "systemctl" || return 1
 
+    touch "$PERSIST_FILE" || return 1
+    chmod 600 "$PERSIST_FILE" || return 1
+
     if [[ ! -f "/etc/systemd/system/$SERVICE_NAME" ]]; then
         log_info "正在安装开机自启服务..."
         cat > "/etc/systemd/system/$SERVICE_NAME" <<EOF
@@ -294,16 +297,14 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash -c 'while read iface ip; do ip addr add \$ip dev \$iface 2>/dev/null || true; done < $PERSIST_FILE'
+ExecStart=/bin/bash -c '[[ -f "$PERSIST_FILE" ]] || exit 0; while read -r iface ip _; do [[ -n "\$iface" && -n "\$ip" ]] && ip addr add "\$ip" dev "\$iface" 2>/dev/null || true; done < "$PERSIST_FILE"'
 RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
 EOF
-        systemctl daemon-reload
-        systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
-        systemctl start "$SERVICE_NAME" >/dev/null 2>&1
-        touch "$PERSIST_FILE"
+        systemctl daemon-reload || return 1
+        systemctl enable --now "$SERVICE_NAME" >/dev/null 2>&1 || return 1
         log_info "服务安装完成。"
     fi
 }
@@ -510,7 +511,7 @@ add_ipv6() {
     local is_persist=0
     if [[ "$mode_choice" == "2" ]]; then
         is_persist=1
-        ensure_service_installed
+        ensure_service_installed || return 1
     else
         log_info "已选择：临时模式"
     fi

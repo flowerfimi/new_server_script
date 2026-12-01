@@ -140,8 +140,15 @@ bash server-configuration.sh --with-nginx-docker --nginx-host-network
 bash server-configuration.sh --with-nginx-docker --force-replace-nginx
 ```
 
+部署时跳过日志自动轮转配置：
+
+```bash
+bash server-configuration.sh --with-nginx-docker --no-nginx-logrotate
+```
+
+部署成功后默认写入 `/etc/logrotate.d/nginx`，针对 `/root/nginx/log/*.log` 按每周或满 `100M` 切分压缩，最多保留 `365` 天，并通过 `docker exec nginx nginx -s reopen` 通知容器重新打开日志文件；引导式初始化与菜单 `8` 均可按需跳过。已有旧配置会先备份到 `/root/nginx/logrotate-nginx.bak.*` 并通过 `logrotate -d` 预检后再替换。
 部署前先检查容器所属 Compose 项目及配置路径。拒绝替换时保留全部文件；`--no-replace-nginx` 会直接跳过外部容器。
-移除待替换的容器前，脚本会验证 Compose 配置、确认其中定义了 `nginx` 服务，并执行 `nginx -t` 配置预检。
+部署前验证 Compose 配置、确认其中定义了 `nginx` 服务并执行 `nginx -t` 配置预检，启动后校验容器稳定处于 `running` 状态。
 首次初始化生成模板，后续执行保留已有配置、站点和 `compose.yaml`，只补齐缺失文件；已有 `nginx.conf` 时保留整个站点配置集合。
 网络模式参数用于首次生成模板；已有 Compose 文件需要手动修改网络模式。部署只更新 `nginx` 服务。
 `--all` 只初始化一次 Nginx；需要备份的文件使用带随机后缀的独立恢复点，重复执行也会保留此前备份。

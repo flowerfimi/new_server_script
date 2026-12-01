@@ -13,8 +13,6 @@
 #   8. 退出脚本
 # ========================================
 
-set -e
-
 # --- 配置 ---
 JAIL_NAME="sshd"
 JAIL_LOCAL="/etc/fail2ban/jail.local"
@@ -215,7 +213,7 @@ get_ip_remaining() {
     local ip=$1
     local now_ts=$(date +%s)
 
-    local log_entry=$(grep " Ban $ip" "$LOG_FILE" 2>/dev/null | grep -v "Restore" | tail -1)
+    local log_entry=$(awk -v ip="$ip" '!/Restore/ && $(NF-1) == "Ban" && $NF == ip' "$LOG_FILE" 2>/dev/null | tail -1)
     if [ -z "$log_entry" ]; then
         echo "未知 (无法从日志找到封禁记录)"
         return
@@ -231,6 +229,7 @@ get_ip_remaining() {
     local base_bantime=31536000
     local increment="false"
     local factor=2
+    local maxtime=157680000
 
     if [ -f "$JAIL_LOCAL" ]; then
         local config_bantime=$(grep -E "^\s*bantime\s*=" "$JAIL_LOCAL" | awk '{print $3}' | tail -n 1)
@@ -245,6 +244,10 @@ get_ip_remaining() {
         if [[ "$config_factor" =~ ^[0-9]+$ ]]; then
             factor=$config_factor
         fi
+        local config_maxtime=$(grep -E "^\s*bantime.maxtime\s*=" "$JAIL_LOCAL" | awk '{print $3}' | tail -n 1)
+        if [[ "$config_maxtime" =~ ^[0-9]+$ ]]; then
+            maxtime=$config_maxtime
+        fi
     fi
 
     if [ "$base_bantime" = "-1" ]; then
@@ -254,10 +257,15 @@ get_ip_remaining() {
 
     local final_bantime=$base_bantime
     if [ "$increment" == "true" ]; then
-        local ban_count=$(grep " Ban $ip" "$LOG_FILE" 2>/dev/null | grep -v "Restore" | wc -l)
+        local ban_count=$(awk -v ip="$ip" '!/Restore/ && $(NF-1) == "Ban" && $NF == ip { c++ } END { print c+0 }' "$LOG_FILE" 2>/dev/null)
         if [ "$ban_count" -gt 1 ]; then
             for ((i=1; i<ban_count; i++)); do
+                if [ "$final_bantime" -ge "$maxtime" ]; then
+                    final_bantime=$maxtime
+                    break
+                fi
                 final_bantime=$((final_bantime * factor))
+                [ "$final_bantime" -gt "$maxtime" ] && final_bantime=$maxtime
             done
         fi
     fi
@@ -435,13 +443,17 @@ attack_stats_total() {
         | awk '{printf "    %-15s %s 次\n", $2, $1}'
 }
 
-# 辅助函数：读取所有日志文件（包括压缩文件）
+# 辅助函数：按从旧到新顺序读取所有日志文件（包括压缩归档，主日志排最后）
 _read_all_logs() {
-    for logfile in $LOG_FILES; do
+    local logfile
+    while IFS= read -r logfile; do
         if [ -f "$logfile" ]; then
             read_log_file "$logfile"
         fi
-    done
+    done < <(ls -1tr $LOG_FILES 2>/dev/null | grep -Fxv "$LOG_FILE" || true)
+    if [ -f "$LOG_FILE" ]; then
+        read_log_file "$LOG_FILE"
+    fi
 }
 
 # 7. 查看详细封禁列表
@@ -507,7 +519,7 @@ _get_ip_sortable_info() {
     local now_ts=$(date +%s)
 
     # 从所有日志文件中搜索最后一条Ban记录
-    local log_entry=$(_read_all_logs | grep " Ban $ip" | grep -v "Restore" | tail -1)
+    local log_entry=$(_read_all_logs | awk -v ip="$ip" '!/Restore/ && $(NF-1) == "Ban" && $NF == ip' | tail -1)
     [ -z "$log_entry" ] && return
 
     local ban_datetime=$(echo "$log_entry" | awk '{print $1" "$2}' | cut -d',' -f1)
@@ -517,6 +529,7 @@ _get_ip_sortable_info() {
     local base_bantime=31536000
     local increment="false"
     local factor=2
+    local maxtime=157680000
 
     if [ -f "$JAIL_LOCAL" ]; then
         local config_bantime=$(grep -E "^\s*bantime\s*=" "$JAIL_LOCAL" | awk '{print $3}' | tail -n 1)
@@ -525,6 +538,8 @@ _get_ip_sortable_info() {
         [[ "$config_increment" == "true" ]] && increment="true"
         local config_factor=$(grep -E "^\s*bantime.factor\s*=" "$JAIL_LOCAL" | awk '{print $3}' | tail -n 1)
         [[ "$config_factor" =~ ^[0-9]+$ ]] && factor=$config_factor
+        local config_maxtime=$(grep -E "^\s*bantime.maxtime\s*=" "$JAIL_LOCAL" | awk '{print $3}' | tail -n 1)
+        [[ "$config_maxtime" =~ ^[0-9]+$ ]] && maxtime=$config_maxtime
     fi
 
     if [ "$base_bantime" = "-1" ]; then
@@ -535,10 +550,15 @@ _get_ip_sortable_info() {
     local final_bantime=$base_bantime
     if [ "$increment" == "true" ]; then
         # 从所有日志文件中统计Ban次数
-        local ban_count=$(_read_all_logs | grep " Ban $ip" | grep -v "Restore" | wc -l)
+        local ban_count=$(_read_all_logs | awk -v ip="$ip" '!/Restore/ && $(NF-1) == "Ban" && $NF == ip { c++ } END { print c+0 }')
         if [ "$ban_count" -gt 1 ]; then
             for ((i=1; i<ban_count; i++)); do
+                if [ "$final_bantime" -ge "$maxtime" ]; then
+                    final_bantime=$maxtime
+                    break
+                fi
                 final_bantime=$((final_bantime * factor))
+                [ "$final_bantime" -gt "$maxtime" ] && final_bantime=$maxtime
             done
         fi
     fi
@@ -553,36 +573,38 @@ _get_ip_sortable_info() {
 
 # --- 主菜单 ---
 show_menu() {
-    clear
-    echo "============================================="
-    echo "      Fail2Ban SSH 防护一键管理脚本 (v2.0)"
-    echo "============================================="
-    echo " 1. 安装并配置 Fail2Ban"
-    echo " 2. 查看 SSH 防护状态"
-    echo " 3. 查看 Fail2Ban 日志尾部"
-    echo " 4. 重启 Fail2Ban 服务"
-    echo " 5. 今日攻击统计"
-    echo " 6. 历史累计攻击统计"
-    echo " 7. 查看详细封禁列表"
-    echo " 8. 退出脚本"
-    echo "---------------------------------------------"
-    read -p "请输入选项 [1-8]: " choice
+    local choice=""
+    while true; do
+        clear
+        echo "============================================="
+        echo "      Fail2Ban SSH 防护一键管理脚本 (v2.0)"
+        echo "============================================="
+        echo " 1. 安装并配置 Fail2Ban"
+        echo " 2. 查看 SSH 防护状态"
+        echo " 3. 查看 Fail2Ban 日志尾部"
+        echo " 4. 重启 Fail2Ban 服务"
+        echo " 5. 今日攻击统计"
+        echo " 6. 历史累计攻击统计"
+        echo " 7. 查看详细封禁列表"
+        echo " 8. 退出脚本"
+        echo "---------------------------------------------"
+        read -r -p "请输入选项 [1-8]: " choice || exit 0
 
-    case "$choice" in
-        1) install_fail2ban ;;
-        2) view_status ;;
-        3) view_logs ;;
-        4) restart_service ;;
-        5) attack_stats_today ;;
-        6) attack_stats_total ;;
-        7) view_detailed_ban_list ;;
-        8) echo "退出脚本。"; exit 0 ;;
-        *) echo "无效选项，请输入 1-8 之间的数字。"; sleep 1 ;;
-    esac
+        case "$choice" in
+            1) install_fail2ban || true ;;
+            2) view_status || true ;;
+            3) view_logs || true ;;
+            4) restart_service || true ;;
+            5) attack_stats_today || true ;;
+            6) attack_stats_total || true ;;
+            7) view_detailed_ban_list || true ;;
+            8) echo "退出脚本。"; exit 0 ;;
+            *) echo "无效选项，请输入 1-8 之间的数字。"; sleep 1; continue ;;
+        esac
 
-    echo ""
-    read -p "按 Enter 键返回主菜单..."
-    show_menu
+        echo ""
+        read -r -p "按 Enter 键返回主菜单..." _ || exit 0
+    done
 }
 
 # --- 脚本入口 ---
